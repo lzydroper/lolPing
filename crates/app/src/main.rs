@@ -2,16 +2,19 @@ mod overlay;
 mod settings;
 mod state;
 mod tray;
+mod wheel_gfx;
 
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    px, App, AppContext, Bounds, Point, Size, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    px, App, AppContext, Bounds, Point, Size, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions,
 };
+use lolping_core::config::UiThemeMode;
 use lolping_core::input_sm::SmAction;
 use lolping_win_hook::{apply_overlay_window_styles, query_displays, DisplayInfo, HookHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -89,6 +92,11 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            let init_theme = match shared_for_app.lock().unwrap().config.theme_mode {
+                UiThemeMode::Light => ThemeMode::Light,
+                UiThemeMode::Dark => ThemeMode::Dark,
+            };
+            Theme::change(init_theme, None, cx);
 
             // 1. Open one transparent, click-through, non-activating, topmost GPUI overlay per display.
             let gpui_displays = cx.displays();
@@ -160,32 +168,25 @@ fn main() {
                             }
                         }
                     }
-                    cx.new(|_| OverlayView {
-                        display: disp_ov,
-                        shared: Arc::clone(&shared_ov),
-                    })
+                    cx.new(|_| OverlayView::new(disp_ov, Arc::clone(&shared_ov)))
                 });
                 overlay_tasks.push((disp.clone(), task));
             }
 
-            // 2. Open macOS System Settings–style Settings window with frosted Windows 11 blur backdrop.
+            // 2. Open frameless macOS System Settings–style Settings window with integrated TitleBar.
             let settings_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::new(px(120.0), px(90.0)),
+                    origin: Point::new(px(110.0), px(80.0)),
                     size: Size {
-                        width: px(920.0),
-                        height: px(640.0),
+                        width: px(960.0),
+                        height: px(660.0),
                     },
                 })),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("lolPing 设置".into()),
-                    ..Default::default()
-                }),
                 focus: !smoke_test,
                 show: true,
                 kind: WindowKind::Normal,
                 window_background: WindowBackgroundAppearance::Blurred,
-                ..Default::default()
+                ..TitleBar::window_options()
             };
 
             let shared_settings = Arc::clone(&shared_for_app);

@@ -3370,10 +3370,12 @@ name = "lolping-app"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "image",
  "lolping-audio",
  "lolping-core",
  "lolping-win-hook",
  "raw-window-handle",
+ "smallvec",
  "windows",
 ]
 

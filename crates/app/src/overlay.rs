@@ -1,22 +1,27 @@
 use std::f32::consts::TAU;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gpui_kit::{
-    canvas, div, img, point, prelude::*, px, rgb, rgba, Context, ObjectFit, Path, PathBuilder,
-    Pixels, Point, Window,
+    canvas, div, img, point, prelude::*, px, rgb, rgba, Context, ObjectFit, Path as GpuiPath,
+    PathBuilder, Pixels, Point, Window,
 };
+use lolping_core::config::CustomSprayItem;
 use lolping_core::wheel::{SlotAction, WheelDef};
 use lolping_win_hook::DisplayInfo;
 
 use crate::state::{
-    resolve_slot_icon, resolve_spray_image, slot_display_name, AppState, SPRAY_POP_ANIM_MS,
+    resolve_ping_texture, resolve_slot_icon, resolve_spray_image, slot_display_name, AppState,
+    SPRAY_POP_ANIM_MS,
 };
+use crate::wheel_gfx::WheelGfxCache;
 
 fn build_circle_path(
     center: Point<Pixels>,
     radius: f32,
     stroke_width: Option<Pixels>,
-) -> Option<Path> {
+) -> Option<GpuiPath> {
     let mut b = match stroke_width {
         Some(w) => PathBuilder::stroke(w),
         None => PathBuilder::fill(),
@@ -24,33 +29,9 @@ fn build_circle_path(
     let steps = 56usize;
     for i in 0..steps {
         let a = (i as f32 / steps as f32) * TAU;
-        let p = point(center.x + px(radius * a.cos()), center.y + px(radius * a.sin()));
-        if i == 0 {
-            b.move_to(p);
-        } else {
-            b.line_to(p);
-        }
-    }
-    b.close();
-    b.build().ok()
-}
-
-/// Builds a radial annulus wedge between `r_inner` and `r_outer` from `a0` to `a1` (radians, screen coords).
-fn build_wedge_path(
-    center: Point<Pixels>,
-    r_inner: f32,
-    r_outer: f32,
-    a0: f32,
-    a1: f32,
-) -> Option<Path> {
-    let mut b = PathBuilder::fill();
-    let arc_steps = 16usize;
-    for i in 0..=arc_steps {
-        let t = i as f32 / arc_steps as f32;
-        let a = a0 + (a1 - a0) * t;
         let p = point(
-            center.x + px(r_outer * a.cos()),
-            center.y + px(r_outer * a.sin()),
+            center.x + px(radius * a.cos()),
+            center.y + px(radius * a.sin()),
         );
         if i == 0 {
             b.move_to(p);
@@ -58,23 +39,7 @@ fn build_wedge_path(
             b.line_to(p);
         }
     }
-    for i in (0..=arc_steps).rev() {
-        let t = i as f32 / arc_steps as f32;
-        let a = a0 + (a1 - a0) * t;
-        let p = point(
-            center.x + px(r_inner * a.cos()),
-            center.y + px(r_inner * a.sin()),
-        );
-        b.line_to(p);
-    }
     b.close();
-    b.build().ok()
-}
-
-fn build_line_path(a: Point<Pixels>, b_pt: Point<Pixels>, width: Pixels) -> Option<Path> {
-    let mut b = PathBuilder::stroke(width);
-    b.move_to(a);
-    b.line_to(b_pt);
     b.build().ok()
 }
 
@@ -98,227 +63,288 @@ fn pop_scale(t: f32) -> f32 {
     }
 }
 
+/// Fits longer labels cleanly inside the center hub.
+fn fit_hub_label(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() > 10 {
+        let truncated: String = chars[..9].iter().collect();
+        format!("{truncated}…")
+    } else {
+        s.to_string()
+    }
+}
+
 pub struct OverlayView {
     pub display: DisplayInfo,
     pub shared: Arc<Mutex<AppState>>,
+    pub gfx: WheelGfxCache,
+    last_open_sig: Option<(usize, String)>,
+    opened_at: Instant,
 }
 
 impl OverlayView {
+    pub fn new(display: DisplayInfo, shared: Arc<Mutex<AppState>>) -> Self {
+        Self {
+            display,
+            shared,
+            gfx: WheelGfxCache::default(),
+            last_open_sig: None,
+            opened_at: Instant::now(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_wheel_layer(
-        &self,
+        &mut self,
         def: &WheelDef,
         center: (f64, f64),
         hovered: Option<usize>,
-        cursor: (f64, f64),
         is_sub: bool,
         dimmed: bool,
         colorblind: bool,
-        state: &AppState,
-    ) -> impl IntoElement {
-        let inner_r = def.dead_zone_px();
-        let outer_r = def.outer_radius_px();
-        let pad = 28.0f32;
-        let box_r = outer_r + pad;
-        let box_size = box_r * 2.0;
+        show_labels: bool,
+        open_scale: f32,
+        open_alpha: f32,
+        assets_dir: &Path,
+        custom_sprays: &[CustomSprayItem],
+    ) -> impl IntoElement + use<> {
+        let raw_size = def.size_px.clamp(300.0, 820.0);
+        let eff_size = raw_size * open_scale;
+        let half = eff_size * 0.5;
+        let scale = eff_size / 600.0;
+        let inner_r = def.dead_zone_px() * open_scale;
+        let outer_r = def.outer_radius_px() * open_scale;
         let n = def.slots.len().max(1);
         let slice_rad = TAU / (n as f32);
 
-        let accent_rgb = if is_sub { 0xA855F7 } else { 0xC8AA6E };
-        let alpha_mul = if dimmed { 0.38 } else { 1.0 };
+        // Pre-rendered anti-aliased League-style wheel base texture (feathered cardinal petals,
+        // metallic radial ring, gold dividers, inner shadow groove, teal core, double gold bezel,
+        // and RMB cancel glyph).
+        let base_tex = self
+            .gfx
+            .wheel_base(raw_size, def.dead_zone_ratio, n, is_sub, dimmed);
 
-        // Determine slice accent colors for GPU wedge highlights
-        let slice_colors: Vec<u32> = def
-            .slots
-            .iter()
-            .map(|s| {
-                s.accent_color.unwrap_or_else(|| match &s.action {
-                    SlotAction::Ping { ping_id } => lolping_core::catalog::ping_by_id(ping_id)
-                        .map(|p| p.look(colorblind).color)
-                        .unwrap_or(0x2E8BFF),
-                    SlotAction::SubWheel { .. } => 0xA855F7,
-                    SlotAction::Spray { .. } => 0xF2C518,
-                    SlotAction::Emote { .. } => 0x64D2FF,
-                    SlotAction::Command { .. } => 0xFF3B55,
-                    SlotAction::Empty => 0x64748B,
-                })
-            })
-            .collect();
-
-        let rel_cursor = ((cursor.0 - center.0) as f32, (cursor.1 - center.1) as f32);
-        let show_ray = !dimmed && (rel_cursor.0.hypot(rel_cursor.1) > inner_r * 0.55);
-
-        let hovered_for_canvas = if dimmed { None } else { hovered };
-
-        // GPU vector canvas: radial wedges, dividers, gold/purple rings, pointer ray
-        let wheel_canvas = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let c = bounds.center();
-                // Base dark teal / midnight annulus disc
-                if let Some(bg_ring) = build_circle_path(c, outer_r, None) {
-                    let base_hex = if is_sub { 0x161224 } else { 0x091620 };
-                    window.paint_path(bg_ring, rgba_with_alpha(base_hex, 0.78 * alpha_mul));
-                }
-
-                // Draw each sector wedge + subtle hover highlight
-                for i in 0..n {
-                    let a_center = -std::f32::consts::FRAC_PI_2 + slice_rad * (i as f32);
-                    let a0 = a_center - slice_rad * 0.5;
-                    let a1 = a_center + slice_rad * 0.5;
-                    let is_hot = hovered_for_canvas == Some(i);
-                    let wedge_r = if is_hot { outer_r + 12.0 } else { outer_r };
-                    if let Some(wedge) = build_wedge_path(c, inner_r, wedge_r, a0, a1) {
-                        if is_hot {
-                            window.paint_path(
-                                wedge,
-                                rgba_with_alpha(slice_colors[i], 0.42 * alpha_mul),
-                            );
-                        } else if i % 2 == 0 {
-                            window.paint_path(wedge, rgba_with_alpha(0xFFFFFF, 0.04 * alpha_mul));
+        // Optional hovered slice glow wedge texture
+        let hot_idx = if dimmed { None } else { hovered };
+        let hover_tex = hot_idx.map(|idx| {
+            let tint = def
+                .slots
+                .get(idx)
+                .and_then(|s| {
+                    s.accent_color.or_else(|| match &s.action {
+                        SlotAction::Ping { ping_id } => {
+                            lolping_core::catalog::ping_by_id(ping_id)
+                                .map(|p| p.look(colorblind).color)
                         }
-                    }
+                        SlotAction::SubWheel { .. } => Some(0xA855F7),
+                        SlotAction::Spray { .. } => Some(0xF2C518),
+                        SlotAction::Emote { .. } => Some(0x64D2FF),
+                        SlotAction::Command { .. } => Some(0xFF3B55),
+                        SlotAction::Empty => None,
+                    })
+                })
+                .unwrap_or(0xC8AA6E);
+            self.gfx
+                .hover_wedge(raw_size, def.dead_zone_ratio, n, idx, tint)
+        });
 
-                    // Divider ray
-                    let p0 = point(c.x + px(inner_r * a0.cos()), c.y + px(inner_r * a0.sin()));
-                    let p1 = point(c.x + px(outer_r * a0.cos()), c.y + px(outer_r * a0.sin()));
-                    if let Some(div_line) = build_line_path(p0, p1, px(1.2)) {
-                        window.paint_path(div_line, rgba_with_alpha(accent_rgb, 0.42 * alpha_mul));
-                    }
-                }
-
-                // Outer rim stroke
-                if let Some(outer_stroke) = build_circle_path(c, outer_r, Some(px(2.0))) {
-                    window.paint_path(outer_stroke, rgba_with_alpha(accent_rgb, 0.75 * alpha_mul));
-                }
-
-                // Center dead-zone disc & accent ring
-                if let Some(hub_fill) = build_circle_path(c, inner_r, None) {
-                    let hub_hex = if is_sub { 0x1D1730 } else { 0x0B1E29 };
-                    window.paint_path(hub_fill, rgba_with_alpha(hub_hex, 0.90 * alpha_mul));
-                }
-                if let Some(hub_ring) = build_circle_path(c, inner_r, Some(px(2.8))) {
-                    window.paint_path(hub_ring, rgba_with_alpha(accent_rgb, 0.95 * alpha_mul));
-                }
-
-                // Directional cursor indicator ray
-                if show_ray {
-                    let dist = rel_cursor.0.hypot(rel_cursor.1).min(outer_r);
-                    let ang = rel_cursor.1.atan2(rel_cursor.0);
-                    let p0 = point(
-                        c.x + px((inner_r - 4.0) * ang.cos()),
-                        c.y + px((inner_r - 4.0) * ang.sin()),
-                    );
-                    let p1 = point(c.x + px(dist * ang.cos()), c.y + px(dist * ang.sin()));
-                    let ray_col = hovered_for_canvas
-                        .and_then(|i| slice_colors.get(i).copied())
-                        .unwrap_or(accent_rgb);
-                    if let Some(ray) = build_line_path(p0, p1, px(2.5)) {
-                        window.paint_path(ray, rgba_with_alpha(ray_col, 0.90));
-                    }
-                }
-            },
-        )
-        .size_full();
-
-        // Center hub label (hovered slot name or wheel title)
-        let center_title = hovered
-            .filter(|_| !dimmed)
+        let center_title = hot_idx
             .and_then(|i| def.slots.get(i))
-            .map(|s| slot_display_name(&s.action, s.label.as_deref()))
-            .unwrap_or_else(|| def.name.clone());
+            .map(|s| fit_hub_label(&slot_display_name(&s.action, s.label.as_deref())))
+            .unwrap_or_else(|| fit_hub_label(&def.name));
+
+        let hub_icon_path = resolve_ping_texture(assets_dir, "generic_ping");
+        let hub_icon_sz = (40.0 * scale).clamp(24.0, 48.0);
 
         let mut container = div()
             .absolute()
-            .left(px(center.0 as f32 - box_r))
-            .top(px(center.1 as f32 - box_r))
-            .w(px(box_size))
-            .h(px(box_size))
-            .child(wheel_canvas)
+            .left(px(center.0 as f32 - half))
+            .top(px(center.1 as f32 - half))
+            .w(px(eff_size))
+            .h(px(eff_size))
+            .opacity(open_alpha)
+            .child(img(base_tex).size_full().object_fit(ObjectFit::Contain));
+
+        if let Some(wedge_tex) = hover_tex {
+            container = container.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(img(wedge_tex).size_full().object_fit(ObjectFit::Contain)),
+            );
+        }
+
+        // Authentic League center hub: top generic_ping icon, cyan title, bottom "BACK" next to RMB glyph
+        container = container
             .child(
                 div()
                     .absolute()
-                    .left(px(box_r - inner_r + 8.0))
-                    .top(px(box_r - 22.0))
-                    .w(px((inner_r - 8.0) * 2.0))
+                    .left(px(half - hub_icon_sz * 0.5))
+                    .top(px(half - 58.0 * scale))
+                    .w(px(hub_icon_sz))
+                    .h(px(hub_icon_sz))
+                    .opacity(if dimmed { 0.45 } else { 0.95 })
+                    .child(img(hub_icon_path).size_full().object_fit(ObjectFit::Contain)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(half - inner_r + 10.0 * scale))
+                    .top(px(half - 10.0 * scale))
+                    .w(px((inner_r - 10.0 * scale) * 2.0))
                     .flex()
-                    .flex_col()
                     .items_center()
                     .justify_center()
+                    .opacity(if dimmed { 0.45 } else { 1.0 })
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px((15.0 * scale).clamp(11.0, 17.0)))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(if is_sub {
-                                rgb(0xE9D5FF)
+                                rgb(0xD8B4FE)
                             } else {
-                                rgb(0xF0E6D2)
+                                rgb(0x1FA9E0)
                             })
                             .child(center_title),
-                    )
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(half - 8.0 * scale))
+                    .top(px(half + 41.0 * scale))
+                    .opacity(if dimmed { 0.3 } else { 0.78 })
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgba(0x94A3B8CC))
-                            .child(if is_sub { "松手触发 · 中心取消" } else { "松手触发" }),
+                            .text_size(px((9.5 * scale).clamp(8.0, 11.0)))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(if is_sub {
+                                rgb(0xA89CC2)
+                            } else {
+                                rgb(0x6C7A7C)
+                            })
+                            .child("BACK"),
                     ),
             );
 
-        // Render real PNG icons + crisp labels inside each wedge
+        // Slice icons: authentic 48px icons at iconR = (innerR + outerR)/2
+        // Ping icons are desaturated antique-gold when idle, full-color + 1.18x when hovered!
+        // Emotes & Sprays stay full color (round clipped for emotes) and scale 1.18x on hover.
         let icon_ring_r = (inner_r + outer_r) * 0.5;
+        let base_icon_sz = (48.0 * scale).clamp(32.0, 56.0);
+
         for (i, slot) in def.slots.iter().enumerate() {
             let ang = -std::f32::consts::FRAC_PI_2 + slice_rad * (i as f32);
-            let cx_pos = box_r + icon_ring_r * ang.cos();
-            let cy_pos = box_r + icon_ring_r * ang.sin();
-            let hot = !dimmed && hovered == Some(i);
-            let icon_sz = if hot { 52.0 } else { 42.0 };
+            let cx_pos = half + icon_ring_r * ang.cos();
+            let cy_pos = half + icon_ring_r * ang.sin();
+            let hot = hot_idx == Some(i);
+            let icon_sz = if hot {
+                base_icon_sz * 1.18
+            } else {
+                base_icon_sz
+            };
             let icon_path = resolve_slot_icon(
                 &slot.action,
                 colorblind,
-                &state.assets_dir,
-                &state.config.custom_sprays,
+                assets_dir,
+                custom_sprays,
             );
+            let is_ping = matches!(slot.action, SlotAction::Ping { .. });
+            let is_emote = matches!(slot.action, SlotAction::Emote { .. });
             let is_sub_slot = matches!(slot.action, SlotAction::SubWheel { .. });
-            let label = slot_display_name(&slot.action, slot.label.as_deref());
 
-            let mut slot_el = div()
+            let mut icon_wrap = div()
                 .absolute()
-                .left(px(cx_pos - 36.0))
-                .top(px(cy_pos - 34.0))
-                .w(px(72.0))
+                .left(px(cx_pos - icon_sz * 0.5))
+                .top(px(cy_pos - icon_sz * 0.5 - if show_labels { 7.0 * scale } else { 0.0 }))
+                .w(px(icon_sz))
+                .h(px(icon_sz))
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap(px(2.0))
-                .opacity(if dimmed {
-                    0.35
-                } else if hot {
-                    1.0
-                } else {
-                    0.82
-                });
+                .justify_center()
+                .opacity(if dimmed { 0.35 } else { 1.0 });
 
             if let Some(path) = icon_path {
-                slot_el = slot_el.child(
-                    img(path)
-                        .w(px(icon_sz))
-                        .h(px(icon_sz))
-                        .object_fit(ObjectFit::Contain),
+                if is_ping && !hot {
+                    if let Some(gold) = self.gfx.idle_gold_icon(&path) {
+                        icon_wrap = icon_wrap.child(
+                            img(gold)
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        );
+                    } else {
+                        icon_wrap = icon_wrap.child(
+                            img(path)
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        );
+                    }
+                } else if is_emote {
+                    icon_wrap = icon_wrap
+                        .rounded(px(999.0))
+                        .overflow_hidden()
+                        .child(img(path).size_full().object_fit(ObjectFit::Cover));
+                } else {
+                    icon_wrap = icon_wrap.child(
+                        img(path)
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    );
+                }
+            }
+
+            // Subtle corner indicator pill on SubWheel slots so users immediately spot Level-2 expansion
+            if is_sub_slot {
+                icon_wrap = icon_wrap.child(
+                    div()
+                        .absolute()
+                        .right(px(-3.0))
+                        .bottom(px(-2.0))
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(999.0))
+                        .bg(if hot {
+                            rgba(0xA855F7EE)
+                        } else {
+                            rgba(0x6D28D9CC)
+                        })
+                        .text_size(px(9.0))
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .child("▸"),
                 );
             }
 
-            slot_el = slot_el.child(
-                div()
-                    .text_xs()
-                    .text_color(if hot {
-                        rgb(0xFFFFFF)
-                    } else if is_sub_slot {
-                        rgb(0xD8B4FE)
-                    } else {
-                        rgb(0xCBD5E1)
-                    })
-                    .child(label),
-            );
+            container = container.child(icon_wrap);
 
-            container = container.child(slot_el);
+            // Optional slice text label (OFF by default to stay 100% clean League-authentic)
+            if show_labels {
+                let label = slot_display_name(&slot.action, slot.label.as_deref());
+                container = container.child(
+                    div()
+                        .absolute()
+                        .left(px(cx_pos - 42.0))
+                        .top(px(cy_pos + icon_sz * 0.44))
+                        .w(px(84.0))
+                        .flex()
+                        .justify_center()
+                        .opacity(if dimmed { 0.35 } else { 1.0 })
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(0x0B131ACC))
+                                .text_size(px((10.5 * scale).clamp(9.0, 12.0)))
+                                .text_color(if hot {
+                                    rgb(0xFFFFFF)
+                                } else {
+                                    rgb(0xE2E8F0)
+                                })
+                                .child(label),
+                        ),
+                );
+            }
         }
 
         container
@@ -330,8 +356,27 @@ impl Render for OverlayView {
         let guard = self.shared.lock().unwrap();
         let disp_id = self.display.index;
 
+        // Track open transitions for crisp 120ms ease-out scale (0.85 -> 1.0) + fade-in
+        let cur_sig = guard.nav.as_ref().and_then(|(nd, nav)| {
+            if *nd == disp_id {
+                nav.layers
+                    .last()
+                    .map(|l| (nav.layers.len(), l.wheel_id.0.clone()))
+            } else {
+                None
+            }
+        });
+        if cur_sig != self.last_open_sig {
+            if cur_sig.is_some() {
+                self.opened_at = Instant::now();
+            }
+            self.last_open_sig = cur_sig;
+        }
+        let open_t = (self.opened_at.elapsed().as_secs_f32() / 0.12).clamp(0.0, 1.0);
+        let ease_out = 1.0 - (1.0 - open_t).powi(3);
+
         // Demand-driven VSync: only request next animation frame while animations/wheel are active (0% idle GPU!)
-        if guard.has_active_animations(disp_id) {
+        if guard.has_active_animations(disp_id) || (self.last_open_sig.is_some() && open_t < 1.0) {
             window.request_animation_frame();
         }
 
@@ -343,7 +388,6 @@ impl Render for OverlayView {
             let age_ms = now_ms.saturating_sub(spray.created_ms);
             let scale = if age_ms < SPRAY_POP_ANIM_MS {
                 let t = (age_ms as f32) / (SPRAY_POP_ANIM_MS as f32);
-                // Crisp splatter impact pop: 1.38 -> 0.96 -> 1.0
                 if t < 0.65 {
                     1.38 - 0.42 * (t / 0.65)
                 } else {
@@ -366,8 +410,11 @@ impl Render for OverlayView {
 
             let sz = spray.size_px * scale;
             let half = sz * 0.5;
-            let img_path =
-                resolve_spray_image(&guard.assets_dir, &spray.spray_id, &guard.config.custom_sprays);
+            let img_path = resolve_spray_image(
+                &guard.assets_dir,
+                &spray.spray_id,
+                &guard.config.custom_sprays,
+            );
 
             root = root.child(
                 div()
@@ -398,46 +445,45 @@ impl Render for OverlayView {
                 })
                 .collect();
 
-            // Paint all ping shockwave rings + ground glow ellipses on one GPU canvas pass
             root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                for &(x, y, col, size_px, elapsed, dur) in &rings_data {
-                                    let c = point(bounds.origin.x + px(x), bounds.origin.y + px(y));
-                                    let fade_out = {
-                                        let tail = dur * 0.14;
-                                        let rem = (dur - elapsed).max(0.0);
-                                        if rem < tail { (rem / tail).clamp(0.0, 1.0) } else { 1.0 }
-                                    };
-                                    // Soft ground glow disc
-                                    if let Some(glow) = build_circle_path(c, size_px * 0.34, None) {
-                                        window.paint_path(glow, rgba_with_alpha(col, 0.22 * fade_out));
+                div().absolute().inset_0().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            for &(x, y, col, size_px, elapsed, dur) in &rings_data {
+                                let c = point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+                                let fade_out = {
+                                    let tail = dur * 0.14;
+                                    let rem = (dur - elapsed).max(0.0);
+                                    if rem < tail {
+                                        (rem / tail).clamp(0.0, 1.0)
+                                    } else {
+                                        1.0
                                     }
-                                    // 3 expanding shockwave rings at 0.0s, 0.22s, 1.40s
-                                    for &delay in &[0.0f32, 0.22, 1.40] {
-                                        let rt = elapsed - delay;
-                                        if (0.0..0.68).contains(&rt) {
-                                            let u = rt / 0.68;
-                                            let r = size_px * (0.25 + 1.15 * u);
-                                            let a = (1.0 - u).powf(1.4) * 0.85 * fade_out;
-                                            if let Some(ring) = build_circle_path(c, r, Some(px(2.6))) {
-                                                window.paint_path(ring, rgba_with_alpha(col, a));
-                                            }
+                                };
+                                if let Some(glow) = build_circle_path(c, size_px * 0.34, None) {
+                                    window.paint_path(glow, rgba_with_alpha(col, 0.22 * fade_out));
+                                }
+                                for &delay in &[0.0f32, 0.22, 1.40] {
+                                    let rt = elapsed - delay;
+                                    if (0.0..0.68).contains(&rt) {
+                                        let u = rt / 0.68;
+                                        let r = size_px * (0.25 + 1.15 * u);
+                                        let a = (1.0 - u).powf(1.4) * 0.85 * fade_out;
+                                        if let Some(ring) =
+                                            build_circle_path(c, r, Some(px(2.6)))
+                                        {
+                                            window.paint_path(ring, rgba_with_alpha(col, a));
                                         }
                                     }
                                 }
-                            },
-                        )
-                        .size_full(),
-                    ),
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
             );
 
-            // Paint ping art icons on top of rings
             for p in &pings_for_disp {
                 let elapsed = p.created_at.elapsed().as_secs_f32();
                 let pop = pop_scale((elapsed / 0.28).clamp(0.0, 1.0));
@@ -446,7 +492,11 @@ impl Render for OverlayView {
                     let tail = p.duration_s * 0.14;
                     let rem = (p.duration_s - elapsed).max(0.0);
                     let fin = (elapsed / 0.12).clamp(0.0, 1.0);
-                    let fout = if rem < tail { (rem / tail).clamp(0.0, 1.0) } else { 1.0 };
+                    let fout = if rem < tail {
+                        (rem / tail).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
                     fin * fout
                 };
                 let sz = p.size_px * pop;
@@ -465,7 +515,11 @@ impl Render for OverlayView {
                                 .w(px(sz))
                                 .h(px(sz))
                                 .opacity(fade)
-                                .child(img(p.art_paths[0].clone()).size_full().object_fit(ObjectFit::Contain)),
+                                .child(
+                                    img(p.art_paths[0].clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain),
+                                ),
                         )
                         .child(
                             div()
@@ -475,7 +529,11 @@ impl Render for OverlayView {
                                 .w(px(sz))
                                 .h(px(sz))
                                 .opacity(fade)
-                                .child(img(p.art_paths[1].clone()).size_full().object_fit(ObjectFit::Contain)),
+                                .child(
+                                    img(p.art_paths[1].clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain),
+                                ),
                         );
                 } else if let Some(art) = p.art_paths.first() {
                     root = root.child(
@@ -493,14 +551,22 @@ impl Render for OverlayView {
         }
 
         // 3. Active Animated Emotes
-        for em in guard.active_emotes.iter().filter(|e| e.display_id == disp_id) {
+        for em in guard
+            .active_emotes
+            .iter()
+            .filter(|e| e.display_id == disp_id)
+        {
             let elapsed = em.created_at.elapsed().as_secs_f32();
             let pop = pop_scale((elapsed / 0.28).clamp(0.0, 1.0));
             let bob = ((elapsed * TAU / 1.8).sin()) * 4.0;
             let fade = {
                 let rem = (em.duration_s - elapsed).max(0.0);
                 let fin = (elapsed / 0.14).clamp(0.0, 1.0);
-                let fout = if rem < 0.4 { (rem / 0.4).clamp(0.0, 1.0) } else { 1.0 };
+                let fout = if rem < 0.4 {
+                    (rem / 0.4).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 fin * fout
             };
             let sz = em.size_px * pop;
@@ -513,30 +579,68 @@ impl Render for OverlayView {
                     .w(px(sz))
                     .h(px(sz))
                     .opacity(fade)
-                    .child(img(em.img_path.clone()).size_full().object_fit(ObjectFit::Contain)),
+                    .child(
+                        img(em.img_path.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
             );
         }
 
         // 4. Active Wheel & Nested Level-2 Sub-Wheel (top-most layer)
-        if let Some((nav_disp, nav)) = &guard.nav {
-            if *nav_disp == disp_id {
-                let top_depth = nav.layers.len().saturating_sub(1);
-                for (depth_idx, layer) in nav.layers.iter().enumerate() {
-                    if let Some(def) = guard.catalog.get(&layer.wheel_id) {
-                        let el = self.render_wheel_layer(
-                            def,
-                            layer.center,
-                            layer.hovered_slice,
-                            guard.last_cursor,
-                            depth_idx > 0,
-                            depth_idx < top_depth,
-                            guard.config.colorblind_pings,
-                            &guard,
-                        );
-                        root = root.child(el);
-                    }
+        // Snapshot the layers so we can release the mutex before mutable access to `self.gfx`
+        let wheel_layers: Vec<(WheelDef, (f64, f64), Option<usize>, bool, bool)> =
+            if let Some((nav_disp, nav)) = &guard.nav {
+                if *nav_disp == disp_id {
+                    let top_depth = nav.layers.len().saturating_sub(1);
+                    nav.layers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(depth_idx, layer)| {
+                            guard.catalog.get(&layer.wheel_id).map(|def| {
+                                (
+                                    def.clone(),
+                                    layer.center,
+                                    layer.hovered_slice,
+                                    depth_idx > 0,
+                                    depth_idx < top_depth,
+                                )
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
                 }
-            }
+            } else {
+                Vec::new()
+            };
+
+        let colorblind = guard.config.colorblind_pings;
+        let show_labels = guard.config.show_wheel_labels;
+        let assets_dir = guard.assets_dir.clone();
+        let custom_sprays = guard.config.custom_sprays.clone();
+        drop(guard);
+
+        for (def, center, hovered, is_sub, dimmed) in wheel_layers {
+            let (sc, al) = if dimmed {
+                (1.0, 1.0)
+            } else {
+                (0.86 + 0.14 * ease_out, ease_out)
+            };
+            let el = self.render_wheel_layer(
+                &def,
+                center,
+                hovered,
+                is_sub,
+                dimmed,
+                colorblind,
+                show_labels,
+                sc,
+                al,
+                &assets_dir,
+                &custom_sprays,
+            );
+            root = root.child(el);
         }
 
         root

@@ -9,6 +9,14 @@ use crate::wheel::{
     SlotAction, SubWheelOpenMode, WheelCatalog, WheelCommand, WheelDef, WheelId, WheelSlot,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiThemeMode {
+    #[default]
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomSprayItem {
     pub id: String,
@@ -44,6 +52,10 @@ pub struct AppConfig {
     pub tick_sound: bool,
     #[serde(default)]
     pub colorblind_pings: bool,
+    #[serde(default)]
+    pub theme_mode: UiThemeMode,
+    #[serde(default)]
+    pub show_wheel_labels: bool,
     #[serde(default)]
     pub launch_at_startup: bool,
     #[serde(default)]
@@ -93,6 +105,8 @@ impl Default for AppConfig {
             muted: false,
             tick_sound: true,
             colorblind_pings: false,
+            theme_mode: UiThemeMode::Light,
+            show_wheel_labels: false,
             launch_at_startup: false,
             spray: SpraySettings::default(),
             custom_sprays: Vec::new(),
@@ -189,7 +203,7 @@ pub fn default_wheels() -> Vec<WheelDef> {
         WheelDef {
             id: WheelId::new("ping_main"),
             name: "信号轮盘".into(),
-            size_px: 540.0,
+            size_px: 580.0,
             dead_zone_ratio: 0.287,
             slots: vec![
                 ping_slot("danger", "撤退"),
@@ -215,7 +229,7 @@ pub fn default_wheels() -> Vec<WheelDef> {
         WheelDef {
             id: WheelId::new("spray_sub"),
             name: "喷漆与表情".into(),
-            size_px: 440.0,
+            size_px: 460.0,
             dead_zone_ratio: 0.287,
             slots: vec![
                 WheelSlot {

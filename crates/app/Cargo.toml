@@ -6,6 +6,8 @@ license = "MIT"
 
 [dependencies]
 gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg", "gif"] }
+smallvec = "1"
 lolping-core = { path = "../core" }
 lolping-win-hook = { path = "../win-hook" }
 lolping-audio = { path = "../audio" }

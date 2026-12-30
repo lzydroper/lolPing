@@ -103,6 +103,10 @@ impl WheelDef {
     pub fn outer_radius_px(&self) -> f32 {
         (self.size_px * 0.5) * 0.627 // matches 188 / 300
     }
+
+    pub fn ext_radius_px(&self) -> f32 {
+        (self.size_px * 0.5) * 0.96 // matches 288 / 300 cardinal petals
+    }
 }
 
 /// Picks a slice index `0..slot_count` for an offset `(dx, dy)` in screen coordinates (y-down).
