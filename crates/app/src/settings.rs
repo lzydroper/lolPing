@@ -3,11 +3,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    div, img, prelude::*, px, rgb, rgba, Context, FontWeight, ObjectFit, Rgba, SharedString,
-    Window,
+    div, img, point, prelude::*, px, rgb, rgba, Context, FontWeight, ObjectFit, Rgba,
+    ScrollHandle, SharedString, Window,
 };
 use lolping_audio::MAX_CONCURRENT_VOICES;
 use lolping_core::binding::{
@@ -281,6 +282,8 @@ pub struct SettingsView {
     recording_binding_idx: Option<usize>,
     distinguish_sides: bool,
     open_dropdown: Option<BindingDropdown>,
+    page_scroll: ScrollHandle,
+    pool_scroll: ScrollHandle,
 }
 
 impl SettingsView {
@@ -298,6 +301,8 @@ impl SettingsView {
             recording_binding_idx: None,
             distinguish_sides: false,
             open_dropdown: None,
+            page_scroll: ScrollHandle::new(),
+            pool_scroll: ScrollHandle::new(),
         }
     }
 
@@ -740,6 +745,7 @@ impl SettingsView {
                 this.stop_recording();
                 this.open_dropdown = None;
                 this.active_tab = tab;
+                this.page_scroll.set_offset(point(px(0.0), px(0.0)));
                 if tab == SettingsTab::General {
                     this.running_apps = list_running_apps();
                 }
@@ -1709,7 +1715,13 @@ impl SettingsView {
 
         wheel_bar = wheel_bar.child(tab_pills).child(right_actions);
 
-        let mut root = div().flex().flex_col().gap(px(12.0)).child(wheel_bar);
+        let mut root = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(wheel_bar);
 
         let Some(w) = wheels.get(cur_idx) else {
             return root;
@@ -1723,126 +1735,119 @@ impl SettingsView {
         };
         let sz_px = w.size_px.round() as i32;
 
-        // 外观 card (Diameter + Slot Count + Slice Labels switch)
-        root = root
-            .child(self.mac_section_title("外观", p))
-            .child(
-                self.mac_card(p)
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_secondary)
-                                            .child("轮盘直径"),
-                                    )
-                                    .child(self.mac_meter_stepper(
-                                        "wsz-down",
-                                        "wsz-up",
-                                        format!("{sz_px} px"),
-                                        (sz_px as f32 - 320.0) / 440.0,
-                                        p,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Ok(mut g) = this.shared.lock() {
-                                                if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                                    wh.size_px =
-                                                        (wh.size_px - 20.0).clamp(320.0, 760.0);
-                                                    g.apply_config_change();
-                                                }
-                                            }
-                                            cx.notify();
-                                        }),
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Ok(mut g) = this.shared.lock() {
-                                                if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                                    wh.size_px =
-                                                        (wh.size_px + 20.0).clamp(320.0, 760.0);
-                                                    g.apply_config_change();
-                                                }
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_secondary)
-                                            .child("槽位数量"),
-                                    )
-                                    .child(self.mac_meter_stepper(
-                                        "wcnt-down",
-                                        "wcnt-up",
-                                        format!("{n} 槽"),
-                                        (n as f32 - 4.0) / 8.0,
-                                        p,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Ok(mut g) = this.shared.lock() {
-                                                if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                                    if wh.slots.len() > 4 {
-                                                        wh.slots.pop();
-                                                        g.apply_config_change();
-                                                    }
-                                                }
-                                            }
-                                            cx.notify();
-                                        }),
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Ok(mut g) = this.shared.lock() {
-                                                if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                                    if wh.slots.len() < 12 {
-                                                        wh.slots.push(WheelSlot {
-                                                            label: None,
-                                                            accent_color: None,
-                                                            action: SlotAction::Empty,
-                                                        });
-                                                        g.apply_config_change();
-                                                    }
-                                                }
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row(
-                            "扇区显示文字标签",
-                            Some("默认关闭，保留纯净全彩大图标（悬停项名称固定显示在中心圆盘）"),
-                            p,
-                        )
+        // Compact single-row 外观 card (Diameter + Slot Count + Slice Labels switch)
+        // Leaves maximum vertical space so the 2-pane 布局 editor fits 100% inside the window with ZERO outer scroll!
+        root = root.child(
+            div()
+                .w_full()
+                .rounded(px(12.0))
+                .bg(p.card_bg)
+                .border_1()
+                .border_color(p.card_border)
+                .px(px(14.0))
+                .py(px(10.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
                         .child(
-                            Switch::new("sw-wheel-labels")
-                                .checked(show_labels)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.show_wheel_labels = *checked;
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child("直径"),
+                        )
+                        .child(self.mac_meter_stepper(
+                            "wsz-down",
+                            "wsz-up",
+                            format!("{sz_px} px"),
+                            (sz_px as f32 - 320.0) / 440.0,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                        wh.size_px = (wh.size_px - 20.0).clamp(320.0, 760.0);
                                         g.apply_config_change();
                                     }
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            );
+                                }
+                                cx.notify();
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                        wh.size_px = (wh.size_px + 20.0).clamp(320.0, 760.0);
+                                        g.apply_config_change();
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child("槽位"),
+                        )
+                        .child(self.mac_meter_stepper(
+                            "wcnt-down",
+                            "wcnt-up",
+                            format!("{n} 槽"),
+                            (n as f32 - 4.0) / 8.0,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                        if wh.slots.len() > 4 {
+                                            wh.slots.pop();
+                                            g.apply_config_change();
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                        if wh.slots.len() < 12 {
+                                            wh.slots.push(WheelSlot {
+                                                label: None,
+                                                accent_color: None,
+                                                action: SlotAction::Empty,
+                                            });
+                                            g.apply_config_change();
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    Switch::new("sw-wheel-labels")
+                        .checked(show_labels)
+                        .label("扇区文字")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Ok(mut g) = this.shared.lock() {
+                                g.config.show_wheel_labels = *checked;
+                                g.apply_config_change();
+                            }
+                            cx.notify();
+                        })),
+                ),
+        );
 
         // === 布局 card: 2-Pane Interactive Visual Wheel Editor ===
         let editor_sz = 290.0f32;
@@ -2093,6 +2098,7 @@ impl SettingsView {
                     .text_color(p.text_primary)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pool_category = cat;
+                        this.pool_scroll.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
                     }))
                     .child(cat.label()),
@@ -2302,12 +2308,15 @@ impl SettingsView {
         let right_pane = div()
             .flex_1()
             .min_w_0()
+            .h_full()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -2346,6 +2355,7 @@ impl SettingsView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_xs()
                     .text_color(p.text_secondary)
                     .child("点击任意素材即刻替换左侧已选槽位并在桌面预览"),
@@ -2353,27 +2363,41 @@ impl SettingsView {
             .child(
                 div()
                     .id("wheel-asset-pool-scroll")
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .h(px(320.0))
                     .overflow_y_scroll()
-                    .pr(px(4.0))
+                    .track_scroll(&self.pool_scroll)
+                    .vertical_scrollbar(&self.pool_scroll)
+                    .pr(px(10.0))
+                    .py(px(2.0))
                     .child(tile_grid),
             );
 
-        root = root
-            .child(self.mac_section_title("布局", p))
-            .child(
-                self.mac_card(p).child(
+        root = root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .rounded(px(12.0))
+                .bg(p.card_bg)
+                .border_1()
+                .border_color(p.card_border)
+                .px(px(16.0))
+                .py(px(14.0))
+                .flex()
+                .items_stretch()
+                .gap(px(18.0))
+                .child(
                     div()
-                        .w_full()
                         .flex()
-                        .items_start()
-                        .gap(px(18.0))
-                        .child(left_pane)
-                        .child(div().w(px(1.0)).h(px(370.0)).bg(p.divider))
-                        .child(right_pane),
-                ),
-            );
+                        .items_center()
+                        .justify_center()
+                        .child(left_pane),
+                )
+                .child(div().w(px(1.0)).h_full().bg(p.divider))
+                .child(right_pane),
+        );
 
         root
     }
@@ -3589,6 +3613,65 @@ impl Render for SettingsView {
                     ),
             );
 
+        let page_header = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text_primary)
+                    .child(self.active_tab.title()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(self.active_tab.subtitle()),
+            );
+
+        // Wheels tab uses a fixed single-screen viewport so ONLY the right asset grid scrolls
+        // (eliminating nested scroll-chaining completely!). Other tabs scroll cleanly as one page.
+        let main_body: gpui_kit::AnyElement = if self.active_tab == SettingsTab::Wheels {
+            div()
+                .id("settings-fixed-body")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .px(px(24.0))
+                .py(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(page_header)
+                .child(content)
+                .into_any_element()
+        } else {
+            div()
+                .id("settings-scroll-body")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.page_scroll)
+                .vertical_scrollbar(&self.page_scroll)
+                .px(px(24.0))
+                .py(px(18.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(page_header)
+                        .child(content),
+                )
+                .into_any_element()
+        };
+
         div()
             .size_full()
             .bg(p.window_bg)
@@ -3609,43 +3692,7 @@ impl Render for SettingsView {
                         &assets_dir,
                         p,
                     ))
-                    .child(
-                        div()
-                            .id("settings-scroll-body")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .px(px(24.0))
-                            .py(px(18.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(16.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(3.0))
-                                            .child(
-                                                div()
-                                                    .text_xl()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(p.text_primary)
-                                                    .child(self.active_tab.title()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.text_secondary)
-                                                    .child(self.active_tab.subtitle()),
-                                            ),
-                                    )
-                                    .child(content),
-                            ),
-                    ),
+                    .child(main_body),
             )
     }
 }
