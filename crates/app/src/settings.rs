@@ -28,8 +28,8 @@ use lolping_win_hook::{
 };
 
 use crate::state::{
-    resolve_emote_image, resolve_ping_texture, resolve_slot_icon, resolve_spray_image,
-    slot_display_name, AppState,
+    resolve_emote_image, resolve_ping_image, resolve_ping_texture, resolve_slot_icon,
+    resolve_spray_image, slot_display_name, slot_display_name_with_customs, AppState,
 };
 use crate::wheel_gfx::WheelGfxCache;
 
@@ -250,7 +250,7 @@ impl PoolCategory {
     fn label(self) -> &'static str {
         match self {
             Self::Pings => "信号",
-            Self::Sprays => "瓦罗兰特喷漆",
+            Self::Sprays => "喷漆",
             Self::Emotes => "表情",
             Self::SubWheels => "二级轮盘",
             Self::Commands => "指令",
@@ -1600,7 +1600,9 @@ impl SettingsView {
         let colorblind = st.config.colorblind_pings;
         let show_labels = st.config.show_wheel_labels;
         let assets_dir = st.assets_dir.clone();
+        let custom_pings = st.config.custom_pings.clone();
         let custom_sprays = st.config.custom_sprays.clone();
+        let custom_emotes = st.config.custom_emotes.clone();
 
         let mut wheel_bar = div()
             .w_full()
@@ -1631,7 +1633,7 @@ impl SettingsView {
                         this.wheel_selection = WheelSelection::Slot(0);
                         cx.notify();
                     }))
-                    .child(format!("{} ({} 槽)", w.name, w.slots.len())),
+                    .child(w.name.clone()),
             );
         }
 
@@ -1880,7 +1882,14 @@ impl SettingsView {
             let cy_pos = half + icon_r * ang.sin();
             let is_sel = sel == WheelSelection::Slot(i);
             let tile_sz = if n > 8 { 38.0 } else { 44.0 };
-            let icon_path = resolve_slot_icon(&slot.action, colorblind, &assets_dir, &custom_sprays);
+            let icon_path = resolve_slot_icon(
+                &slot.action,
+                colorblind,
+                &assets_dir,
+                &custom_pings,
+                &custom_sprays,
+                &custom_emotes,
+            );
 
             let mut slot_btn = div()
                 .id(SharedString::from(format!("we-slot-{cur_idx}-{i}")))
@@ -1926,10 +1935,16 @@ impl SettingsView {
         }
 
         let center_sel = sel == WheelSelection::Center;
-        let center_icon = w
-            .center_action
-            .as_ref()
-            .and_then(|a| resolve_slot_icon(a, colorblind, &assets_dir, &custom_sprays));
+        let center_icon = w.center_action.as_ref().and_then(|a| {
+            resolve_slot_icon(
+                a,
+                colorblind,
+                &assets_dir,
+                &custom_pings,
+                &custom_sprays,
+                &custom_emotes,
+            )
+        });
         let center_sz = 64.0f32;
         let mut center_btn = div()
             .id(SharedString::from(format!("we-center-{cur_idx}")))
@@ -1981,14 +1996,28 @@ impl SettingsView {
             WheelSelection::Slot(i) => {
                 let s = &w.slots[i];
                 let pos_name = slot_direction_name(i, n);
-                let act_name = slot_display_name(&s.action, s.label.as_deref());
+                let act_name = slot_display_name_with_customs(
+                    &s.action,
+                    s.label.as_deref(),
+                    &custom_pings,
+                    &custom_sprays,
+                    &custom_emotes,
+                );
                 format!("已选槽位：#{} {pos_name} · {act_name}", i + 1)
             }
             WheelSelection::Center => {
                 let act_name = w
                     .center_action
                     .as_ref()
-                    .map(|a| slot_display_name(a, None))
+                    .map(|a| {
+                        slot_display_name_with_customs(
+                            a,
+                            None,
+                            &custom_pings,
+                            &custom_sprays,
+                            &custom_emotes,
+                        )
+                    })
                     .unwrap_or_else(|| "无（未配置）".into());
                 format!("已选：中心短按 · {act_name}")
             }
@@ -2139,6 +2168,60 @@ impl SettingsView {
                         }),
                     ));
                 }
+                for (c_idx, cp) in custom_pings.iter().enumerate() {
+                    let act = SlotAction::Ping {
+                        ping_id: cp.id.clone(),
+                    };
+                    let badge = badge_for_action(&act);
+                    let icon = resolve_ping_image(&assets_dir, &cp.id, colorblind, &custom_pings);
+                    let del_id = cp.id.clone();
+                    tile_grid = tile_grid.child(
+                        div()
+                            .relative()
+                            .child(self.pool_tile(
+                                format!("pt-cping-{c_idx}"),
+                                cp.name.clone(),
+                                Some(icon),
+                                badge,
+                                false,
+                                p,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.assign_action_to_selected_wheel_target(
+                                        act.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pt-cping-del-{c_idx}")))
+                                    .absolute()
+                                    .right(px(4.0))
+                                    .top(px(4.0))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgba(0xFF3B30DD))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Ok(mut g) = this.shared.lock() {
+                                            g.config
+                                                .custom_pings
+                                                .retain(|item| item.id != del_id);
+                                            g.apply_config_change();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    );
+                }
             }
             PoolCategory::Sprays => {
                 for sp in BUILTIN_SPRAYS {
@@ -2220,7 +2303,7 @@ impl SettingsView {
                         emote_ref: em.slug.into(),
                     };
                     let badge = badge_for_action(&act);
-                    let icon = resolve_emote_image(&assets_dir, em.slug);
+                    let icon = resolve_emote_image(&assets_dir, em.slug, &custom_emotes);
                     tile_grid = tile_grid.child(self.pool_tile(
                         format!("pt-em-{}", em.slug),
                         em.name_zh,
@@ -2232,6 +2315,60 @@ impl SettingsView {
                             this.assign_action_to_selected_wheel_target(act.clone(), true, cx);
                         }),
                     ));
+                }
+                for (c_idx, ce) in custom_emotes.iter().enumerate() {
+                    let act = SlotAction::Emote {
+                        emote_ref: ce.id.clone(),
+                    };
+                    let badge = badge_for_action(&act);
+                    let icon = resolve_emote_image(&assets_dir, &ce.id, &custom_emotes);
+                    let del_id = ce.id.clone();
+                    tile_grid = tile_grid.child(
+                        div()
+                            .relative()
+                            .child(self.pool_tile(
+                                format!("pt-cem-{c_idx}"),
+                                ce.name.clone(),
+                                Some(icon),
+                                badge,
+                                true,
+                                p,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.assign_action_to_selected_wheel_target(
+                                        act.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pt-cem-del-{c_idx}")))
+                                    .absolute()
+                                    .right(px(4.0))
+                                    .top(px(4.0))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgba(0xFF3B30DD))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Ok(mut g) = this.shared.lock() {
+                                            g.config
+                                                .custom_emotes
+                                                .retain(|item| item.id != del_id);
+                                            g.apply_config_change();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    );
                 }
             }
             PoolCategory::SubWheels => {
@@ -2307,6 +2444,12 @@ impl SettingsView {
             }
         }
 
+        let can_import = matches!(
+            self.pool_category,
+            PoolCategory::Pings | PoolCategory::Sprays | PoolCategory::Emotes
+        );
+        let import_cat = self.pool_category;
+
         let right_pane = div()
             .flex_1()
             .min_w_0()
@@ -2320,34 +2463,69 @@ impl SettingsView {
                     .w_full()
                     .flex_shrink_0()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(cat_bar)
-                    .when(self.pool_category == PoolCategory::Sprays, |el| {
+                    .when(can_import, |el| {
                         el.child(
                             self.mac_primary_btn("pool-import-img", "+ 导入图片…", p)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(path) = pick_image_file_dialog() {
                                         if let Ok(mut g) = this.shared.lock() {
                                             let stem = path
                                                 .file_stem()
                                                 .and_then(|s| s.to_str())
-                                                .unwrap_or("自定义喷漆")
+                                                .unwrap_or("自定义图片")
                                                 .to_string();
-                                            let id = format!(
-                                                "custom_{}",
-                                                g.config.custom_sprays.len() + 1
-                                            );
-                                            g.config.custom_sprays.push(CustomSprayItem {
-                                                id: id.clone(),
-                                                name: stem,
-                                                file_path: path.to_string_lossy().to_string(),
-                                                sound: None,
-                                            });
-                                            g.apply_config_change();
-                                            g.spawn_preview_spray(&id);
+                                            let file_path = path.to_string_lossy().to_string();
+                                            match import_cat {
+                                                PoolCategory::Pings => {
+                                                    let id = format!(
+                                                        "custom_ping_{}",
+                                                        g.config.custom_pings.len() + 1
+                                                    );
+                                                    g.config.custom_pings.push(CustomSprayItem {
+                                                        id: id.clone(),
+                                                        name: stem,
+                                                        file_path,
+                                                        sound: None,
+                                                    });
+                                                    g.apply_config_change();
+                                                    g.spawn_preview_ping(&id);
+                                                }
+                                                PoolCategory::Sprays => {
+                                                    let id = format!(
+                                                        "custom_spray_{}",
+                                                        g.config.custom_sprays.len() + 1
+                                                    );
+                                                    g.config.custom_sprays.push(CustomSprayItem {
+                                                        id: id.clone(),
+                                                        name: stem,
+                                                        file_path,
+                                                        sound: None,
+                                                    });
+                                                    g.apply_config_change();
+                                                    g.spawn_preview_spray(&id);
+                                                }
+                                                PoolCategory::Emotes => {
+                                                    let id = format!(
+                                                        "custom_emote_{}",
+                                                        g.config.custom_emotes.len() + 1
+                                                    );
+                                                    g.config.custom_emotes.push(CustomSprayItem {
+                                                        id: id.clone(),
+                                                        name: stem,
+                                                        file_path,
+                                                        sound: None,
+                                                    });
+                                                    g.apply_config_change();
+                                                    g.spawn_preview_action(&SlotAction::Emote {
+                                                        emote_ref: id,
+                                                    });
+                                                }
+                                                _ => {}
+                                            }
                                         }
                                         cx.notify();
                                     }

@@ -64,6 +64,10 @@ pub struct AppConfig {
     pub spray: SpraySettings,
     #[serde(default)]
     pub custom_sprays: Vec<CustomSprayItem>,
+    #[serde(default)]
+    pub custom_pings: Vec<CustomSprayItem>,
+    #[serde(default)]
+    pub custom_emotes: Vec<CustomSprayItem>,
     #[serde(default = "default_wheels")]
     pub wheels: Vec<WheelDef>,
     #[serde(default = "default_bindings")]
@@ -113,6 +117,8 @@ impl Default for AppConfig {
             launch_at_startup: false,
             spray: SpraySettings::default(),
             custom_sprays: Vec::new(),
+            custom_pings: Vec::new(),
+            custom_emotes: Vec::new(),
             wheels: default_wheels(),
             bindings: default_bindings(),
         }
@@ -231,7 +237,7 @@ pub fn default_wheels() -> Vec<WheelDef> {
         },
         WheelDef {
             id: WheelId::new("spray_sub"),
-            name: "瓦罗兰特喷漆".into(),
+            name: "喷漆轮盘".into(),
             size_px: 460.0,
             dead_zone_ratio: 0.287,
             slots: vec![

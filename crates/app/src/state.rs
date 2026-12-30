@@ -85,7 +85,35 @@ pub fn resolve_ping_texture(assets_dir: &Path, name: &str) -> PathBuf {
     }
 }
 
-pub fn resolve_emote_image(assets_dir: &Path, slug: &str) -> PathBuf {
+pub fn resolve_ping_image(
+    assets_dir: &Path,
+    ping_id: &str,
+    colorblind: bool,
+    custom_pings: &[CustomSprayItem],
+) -> PathBuf {
+    if let Some(c) = custom_pings.iter().find(|p| p.id == ping_id) {
+        let p = PathBuf::from(&c.file_path);
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Some(def) = ping_by_id(ping_id) {
+        return resolve_ping_texture(assets_dir, def.look(colorblind).icon);
+    }
+    resolve_ping_texture(assets_dir, FALLBACK_TEXTURE)
+}
+
+pub fn resolve_emote_image(
+    assets_dir: &Path,
+    slug: &str,
+    custom_emotes: &[CustomSprayItem],
+) -> PathBuf {
+    if let Some(c) = custom_emotes.iter().find(|e| e.id == slug) {
+        let p = PathBuf::from(&c.file_path);
+        if p.exists() {
+            return p;
+        }
+    }
     let png = assets_dir.join("emotes").join(format!("{slug}.png"));
     if png.exists() {
         return png;
@@ -98,12 +126,22 @@ pub fn resolve_emote_image(assets_dir: &Path, slug: &str) -> PathBuf {
 }
 
 /// Prefers the baked animated `.webp` for on-screen emote playback, falling back to `.png`.
-pub fn resolve_emote_anim_image(assets_dir: &Path, slug: &str) -> PathBuf {
+pub fn resolve_emote_anim_image(
+    assets_dir: &Path,
+    slug: &str,
+    custom_emotes: &[CustomSprayItem],
+) -> PathBuf {
+    if let Some(c) = custom_emotes.iter().find(|e| e.id == slug) {
+        let p = PathBuf::from(&c.file_path);
+        if p.exists() {
+            return p;
+        }
+    }
     let webp = assets_dir.join("emotes").join(format!("{slug}.webp"));
     if webp.exists() {
         return webp;
     }
-    resolve_emote_image(assets_dir, slug)
+    resolve_emote_image(assets_dir, slug, custom_emotes)
 }
 
 /// Prefers animated `.gif` for on-screen VALORANT spray playback when bundled, falling back to `.png`.
@@ -159,25 +197,39 @@ pub fn resolve_slot_icon(
     action: &SlotAction,
     colorblind: bool,
     assets_dir: &Path,
+    custom_pings: &[CustomSprayItem],
     custom_sprays: &[CustomSprayItem],
+    custom_emotes: &[CustomSprayItem],
 ) -> Option<PathBuf> {
     match action {
         SlotAction::Empty => None,
         SlotAction::Ping { ping_id } => {
-            let def = ping_by_id(ping_id)?;
-            let look = def.look(colorblind);
-            Some(resolve_ping_texture(assets_dir, look.icon))
+            Some(resolve_ping_image(assets_dir, ping_id, colorblind, custom_pings))
         }
-        SlotAction::Emote { emote_ref } => Some(resolve_emote_image(assets_dir, emote_ref)),
+        SlotAction::Emote { emote_ref } => {
+            Some(resolve_emote_image(assets_dir, emote_ref, custom_emotes))
+        }
         SlotAction::Spray { spray_id } => {
             Some(resolve_spray_image(assets_dir, spray_id, custom_sprays))
         }
-        SlotAction::Command { .. } => Some(resolve_ping_texture(assets_dir, "pingwheel_visionclearedrender")),
+        SlotAction::Command { .. } => {
+            Some(resolve_ping_texture(assets_dir, "pingwheel_visionclearedrender"))
+        }
         SlotAction::SubWheel { .. } => Some(resolve_ping_texture(assets_dir, "generic_ping")),
     }
 }
 
 pub fn slot_display_name(action: &SlotAction, custom_label: Option<&str>) -> String {
+    slot_display_name_with_customs(action, custom_label, &[], &[], &[])
+}
+
+pub fn slot_display_name_with_customs(
+    action: &SlotAction,
+    custom_label: Option<&str>,
+    custom_pings: &[CustomSprayItem],
+    custom_sprays: &[CustomSprayItem],
+    custom_emotes: &[CustomSprayItem],
+) -> String {
     if let Some(lbl) = custom_label {
         if !lbl.trim().is_empty() {
             return lbl.to_string();
@@ -185,14 +237,23 @@ pub fn slot_display_name(action: &SlotAction, custom_label: Option<&str>) -> Str
     }
     match action {
         SlotAction::Empty => "空槽位".into(),
-        SlotAction::Ping { ping_id } => ping_by_id(ping_id)
-            .map(|p| p.name_zh.to_string())
+        SlotAction::Ping { ping_id } => custom_pings
+            .iter()
+            .find(|p| p.id == *ping_id)
+            .map(|p| p.name.clone())
+            .or_else(|| ping_by_id(ping_id).map(|p| p.name_zh.to_string()))
             .unwrap_or_else(|| ping_id.clone()),
-        SlotAction::Emote { emote_ref } => emote_by_slug(emote_ref)
-            .map(|e| e.name_zh.to_string())
+        SlotAction::Emote { emote_ref } => custom_emotes
+            .iter()
+            .find(|e| e.id == *emote_ref)
+            .map(|e| e.name.clone())
+            .or_else(|| emote_by_slug(emote_ref).map(|e| e.name_zh.to_string()))
             .unwrap_or_else(|| emote_ref.clone()),
-        SlotAction::Spray { spray_id } => builtin_spray_by_id(spray_id)
-            .map(|s| s.name_zh.to_string())
+        SlotAction::Spray { spray_id } => custom_sprays
+            .iter()
+            .find(|s| s.id == *spray_id)
+            .map(|s| s.name.clone())
+            .or_else(|| builtin_spray_by_id(spray_id).map(|s| s.name_zh.to_string()))
             .unwrap_or_else(|| spray_id.clone()),
         SlotAction::Command { command } => match command {
             WheelCommand::ClearAllSprays => "清空喷漆".into(),
@@ -736,38 +797,63 @@ impl AppState {
         let now = self.now_ms();
         match action {
             SlotAction::Ping { ping_id } => {
-                if let Some(def) = ping_by_id(&ping_id) {
+                let (art_paths, color, sound_name, display_name) = if let Some(c) =
+                    self.config.custom_pings.iter().find(|p| p.id == ping_id)
+                {
+                    let p = PathBuf::from(&c.file_path);
+                    let path = if p.exists() {
+                        p
+                    } else {
+                        resolve_ping_texture(&self.assets_dir, FALLBACK_TEXTURE)
+                    };
+                    (
+                        vec![path],
+                        0x2E8BFF,
+                        c.sound.clone().unwrap_or_else(|| "Base".into()),
+                        c.name.clone(),
+                    )
+                } else if let Some(def) = ping_by_id(&ping_id) {
                     let look = def.look(self.config.colorblind_pings);
-                    let art_paths: Vec<PathBuf> = look
+                    let paths: Vec<PathBuf> = look
                         .art
                         .iter()
                         .map(|n| resolve_ping_texture(&self.assets_dir, n))
                         .collect();
-                    let is_allin = art_paths.len() == 2;
-                    if self.config.keep_last_ping {
-                        self.unkeep_all_pings();
-                    }
-                    if self.active_pings.len() >= MAX_ACTIVE_PINGS {
-                        self.active_pings.remove(0);
-                    }
-                    self.active_pings.push(ActivePing {
-                        display_id,
-                        x: anchor.0 as f32,
-                        y: anchor.1 as f32,
-                        color: look.color,
-                        size_px: self.config.ping_size_px,
-                        duration_s: self.config.ping_duration_s,
-                        art_paths,
-                        is_allin,
-                        kept: self.config.keep_last_ping,
-                        created_at: Instant::now(),
-                    });
-                    self.play_sound(&format!("sound:{}", def.sound), 1.0);
-                    self.last_event = format!("信号 [{}] @ ({:.0}, {:.0})", def.name_zh, anchor.0, anchor.1);
+                    (
+                        paths,
+                        look.color,
+                        def.sound.to_string(),
+                        def.name_zh.to_string(),
+                    )
+                } else {
+                    return;
+                };
+
+                let is_allin = art_paths.len() == 2;
+                if self.config.keep_last_ping {
+                    self.unkeep_all_pings();
                 }
+                if self.active_pings.len() >= MAX_ACTIVE_PINGS {
+                    self.active_pings.remove(0);
+                }
+                self.active_pings.push(ActivePing {
+                    display_id,
+                    x: anchor.0 as f32,
+                    y: anchor.1 as f32,
+                    color,
+                    size_px: self.config.ping_size_px,
+                    duration_s: self.config.ping_duration_s,
+                    art_paths,
+                    is_allin,
+                    kept: self.config.keep_last_ping,
+                    created_at: Instant::now(),
+                });
+                self.play_sound(&format!("sound:{sound_name}"), 1.0);
+                self.last_event = format!("信号 [{display_name}] @ ({:.0}, {:.0})", anchor.0, anchor.1);
             }
             SlotAction::Emote { emote_ref } => {
-                let img_path = resolve_emote_anim_image(&self.assets_dir, &emote_ref);
+                let img_path =
+                    resolve_emote_anim_image(&self.assets_dir, &emote_ref, &self.config.custom_emotes);
                 if self.active_emotes.len() >= MAX_ACTIVE_EMOTES {
                     self.active_emotes.remove(0);
                 }

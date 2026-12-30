@@ -14,8 +14,9 @@ use lolping_win_hook::DisplayInfo;
 
 use crate::anim_gfx::AnimGfxCache;
 use crate::state::{
-    resolve_ping_texture, resolve_slot_icon, resolve_spray_anim_image, slot_display_name,
-    ActiveEmote, ActivePing, ActiveToast, AppState, SPRAY_POP_ANIM_MS,
+    resolve_ping_texture, resolve_slot_icon, resolve_spray_anim_image,
+    slot_display_name_with_customs, ActiveEmote, ActivePing, ActiveToast, AppState,
+    SPRAY_POP_ANIM_MS,
 };
 use crate::wheel_gfx::WheelGfxCache;
 
@@ -110,7 +111,9 @@ impl OverlayView {
         open_scale: f32,
         open_alpha: f32,
         assets_dir: &Path,
+        custom_pings: &[CustomSprayItem],
         custom_sprays: &[CustomSprayItem],
+        custom_emotes: &[CustomSprayItem],
     ) -> impl IntoElement + use<> {
         let raw_size = def.size_px.clamp(300.0, 820.0);
         let eff_size = raw_size * open_scale;
@@ -161,7 +164,15 @@ impl OverlayView {
 
         let center_title = hot_idx
             .and_then(|i| def.slots.get(i))
-            .map(|s| fit_hub_label(&slot_display_name(&s.action, s.label.as_deref())))
+            .map(|s| {
+                fit_hub_label(&slot_display_name_with_customs(
+                    &s.action,
+                    s.label.as_deref(),
+                    custom_pings,
+                    custom_sprays,
+                    custom_emotes,
+                ))
+            })
             .unwrap_or_else(|| fit_hub_label(&def.name));
 
         let hub_icon_path = resolve_ping_texture(assets_dir, "generic_ping");
@@ -257,7 +268,9 @@ impl OverlayView {
                 &slot.action,
                 colorblind,
                 assets_dir,
+                custom_pings,
                 custom_sprays,
+                custom_emotes,
             );
             let is_emote = matches!(slot.action, SlotAction::Emote { .. });
             let is_sub_slot = matches!(slot.action, SlotAction::SubWheel { .. });
@@ -320,7 +333,13 @@ impl OverlayView {
 
             // Optional slice text label (OFF by default to stay 100% clean League-authentic)
             if show_labels {
-                let label = slot_display_name(&slot.action, slot.label.as_deref());
+                let label = slot_display_name_with_customs(
+                    &slot.action,
+                    slot.label.as_deref(),
+                    custom_pings,
+                    custom_sprays,
+                    custom_emotes,
+                );
                 container = container.child(
                     div()
                         .absolute()
@@ -384,7 +403,9 @@ impl Render for OverlayView {
         let now_ms = guard.now_ms();
         let mist_override = guard.config.spray.mist_color;
         let assets_dir = guard.assets_dir.clone();
+        let custom_pings = guard.config.custom_pings.clone();
         let custom_sprays = guard.config.custom_sprays.clone();
+        let custom_emotes = guard.config.custom_emotes.clone();
         let colorblind = guard.config.colorblind_pings;
         let show_labels = guard.config.show_wheel_labels;
 
@@ -799,7 +820,9 @@ impl Render for OverlayView {
                 sc,
                 al,
                 &assets_dir,
+                &custom_pings,
                 &custom_sprays,
+                &custom_emotes,
             );
             root = root.child(el);
         }
