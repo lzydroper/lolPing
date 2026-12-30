@@ -2362,16 +2362,21 @@ impl SettingsView {
             )
             .child(
                 div()
-                    .id("wheel-asset-pool-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.pool_scroll)
-                    .vertical_scrollbar(&self.pool_scroll)
-                    .pr(px(10.0))
-                    .py(px(2.0))
-                    .child(tile_grid),
+                    .child(
+                        div()
+                            .id("wheel-asset-pool-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.pool_scroll)
+                            .pr(px(12.0))
+                            .py(px(2.0))
+                            .child(tile_grid),
+                    )
+                    .vertical_scrollbar(&self.pool_scroll),
             );
 
         root = root.child(
@@ -2489,11 +2494,12 @@ impl SettingsView {
             div()
                 .w_full()
                 .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_center()
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text_primary)
-                .flex()
-                .justify_center()
                 .child(label.into()),
         )
     }
@@ -3651,24 +3657,29 @@ impl Render for SettingsView {
                 .into_any_element()
         } else {
             div()
-                .id("settings-scroll-body")
+                .relative()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.page_scroll)
-                .vertical_scrollbar(&self.page_scroll)
-                .px(px(24.0))
-                .py(px(18.0))
                 .child(
                     div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(16.0))
-                        .child(page_header)
-                        .child(content),
+                        .id("settings-scroll-body")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.page_scroll)
+                        .px(px(24.0))
+                        .py(px(18.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(16.0))
+                                .child(page_header)
+                                .child(content),
+                        ),
                 )
+                .vertical_scrollbar(&self.page_scroll)
                 .into_any_element()
         };
 
