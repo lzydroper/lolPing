@@ -72,7 +72,7 @@ struct ActiveCapture {
     pending_non_mod_vk: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DisplayInfo {
     pub index: u32,
     pub phys_x: i32,
@@ -225,6 +225,217 @@ pub fn set_overlay_physical_bounds(hwnd_raw: isize, x: i32, y: i32, w: i32, h: i
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
+}
+
+/// Computes an off-display parked origin `(x, y)` for `disp` so screenshot tools (QQ / WeChat / Snipping Tool)
+/// don't detect the full-screen transparent overlay as a window under the pointer while idle.
+/// Leaves `1px` on-display so Windows preserves this monitor's DPI scale factor without triggering `SW_HIDE` animations.
+/// Returns `None` only if all 4 edges are bordered by other monitors.
+fn compute_parked_origin(disp: &DisplayInfo, all: &[DisplayInfo]) -> Option<(i32, i32)> {
+    let l = disp.phys_x;
+    let t = disp.phys_y;
+    let r = disp.phys_x + disp.phys_w;
+    let b = disp.phys_y + disp.phys_h;
+    let h = (disp.phys_h - 1).max(1);
+    let w = disp.phys_w.max(1);
+
+    let overlaps_h = |o: &DisplayInfo| o.phys_x < r && (o.phys_x + o.phys_w) > l;
+    let overlaps_v = |o: &DisplayInfo| o.phys_y < b && (o.phys_y + o.phys_h) > t;
+
+    let has_top = all.iter().any(|o| o.index != disp.index && overlaps_h(o) && (o.phys_y + o.phys_h) <= t + 4 && (o.phys_y + o.phys_h) >= t - 64);
+    if !has_top {
+        return Some((l, t - h + 1));
+    }
+    let has_bottom = all.iter().any(|o| o.index != disp.index && overlaps_h(o) && o.phys_y >= b - 4 && o.phys_y <= b + 64);
+    if !has_bottom {
+        return Some((l, b - 1));
+    }
+    let has_left = all.iter().any(|o| o.index != disp.index && overlaps_v(o) && (o.phys_x + o.phys_w) <= l + 4 && (o.phys_x + o.phys_w) >= l - 64);
+    if !has_left {
+        return Some((l - w + 1, t));
+    }
+    let has_right = all.iter().any(|o| o.index != disp.index && overlaps_v(o) && o.phys_x >= r - 4 && o.phys_x <= r + 64);
+    if !has_right {
+        return Some((r - 1, t));
+    }
+    None
+}
+
+/// Parks an idle overlay off-display (keeping 1px on-monitor for DPI), or hides it if bordered on all 4 sides.
+pub fn park_overlay_window(hwnd_raw: isize, disp: &DisplayInfo, all: &[DisplayInfo]) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if let Some((px, py)) = compute_parked_origin(disp, all) {
+        let w = disp.phys_w.max(1);
+        let h = (disp.phys_h - 1).max(1);
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), px, py, w, h, SWP_NOACTIVATE);
+        }
+    } else {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Restores a parked overlay to cover `disp` (inset 1px at bottom for taskbar coexistence) and re-asserts TOPMOST.
+pub fn unpark_overlay_window(hwnd_raw: isize, disp: &DisplayInfo) {
+    let w = disp.phys_w.max(1);
+    let h = (disp.phys_h - 1).max(1);
+    set_overlay_physical_bounds(hwnd_raw, disp.phys_x, disp.phys_y, w, h);
+}
+
+/// Hides a regular app window (e.g., Settings -> hide to system tray on close).
+pub fn hide_window(hwnd_raw: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd_raw as *mut _), SW_HIDE);
+    }
+}
+
+/// Restores and activates a hidden or minimized app window.
+pub fn show_window_and_focus(hwnd_raw: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Single-instance mutex guard. Keeps the mutex alive for the lifetime of the app.
+pub struct SingleInstanceGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// Tries to acquire the process-wide single-instance mutex.
+    /// Returns `Some(guard)` if this is the primary instance; `None` if another instance is already running
+    /// (in which case it attempts to bring the existing Settings window to the foreground).
+    pub fn acquire_or_activate_existing() -> Option<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        };
+
+        let name: Vec<u16> = "Local\\lolPing-rs-SingleInstance\0".encode_utf16().collect();
+        let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }.ok()?;
+        let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if already {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+                // Try bringing existing Settings window to front
+                for title in ["lolPing 设置\0", "lolPing\0"] {
+                    let wide: Vec<u16> = title.encode_utf16().collect();
+                    if let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) {
+                        if !hwnd.0.is_null() {
+                            let _ = ShowWindow(hwnd, SW_SHOW);
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
+                            break;
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        Some(Self { handle })
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+const RUN_REG_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
+const RUN_REG_VALUE: &str = "lolPing-rs\0";
+
+/// Enables or disables launching `lolPing` automatically at Windows logon (`--hidden` in tray).
+pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = RUN_REG_SUBKEY.encode_utf16().collect();
+    let val_name: Vec<u16> = RUN_REG_VALUE.encode_utf16().collect();
+    let mut hkey = HKEY::default();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_res.is_err() {
+        return Err(format!("打开开机启动注册表失败: {:?}", open_res));
+    }
+
+    let result = if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败: {e}"))?;
+        let cmd = format!("\"{}\" --hidden\0", exe.display());
+        let wide: Vec<u16> = cmd.encode_utf16().collect();
+        let bytes = unsafe {
+            std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)
+        };
+        let r = unsafe { RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(bytes)) };
+        if r.is_err() {
+            Err(format!("写入开机启动失败: {:?}", r))
+        } else {
+            Ok(())
+        }
+    } else {
+        let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) };
+        Ok(())
+    };
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    result
+}
+
+/// Checks whether the `HKCU\...\Run\lolPing-rs` startup entry is currently present.
+pub fn is_launch_at_startup_enabled() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    let subkey: Vec<u16> = RUN_REG_SUBKEY.encode_utf16().collect();
+    let val_name: Vec<u16> = RUN_REG_VALUE.encode_utf16().collect();
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    let exists = unsafe {
+        RegQueryValueExW(hkey, PCWSTR(val_name.as_ptr()), None, None, None, None).is_ok()
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    exists
 }
 
 #[derive(Debug, Clone, Default)]

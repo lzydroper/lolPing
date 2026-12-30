@@ -19,9 +19,9 @@ $Curated = @(
     @{ Id = "val_sova_snack";     Uuid = "0f20c96b-4865-2440-efea-d38eb1d2bf01"; Name = "是猎枭不是夜宵"; Color = "0x38BDF8" },
     @{ Id = "val_walk_dont_run";  Uuid = "b3618996-4966-691c-e8a5-758f500d0992"; Name = "用走的，不要跑"; Color = "0xFF4655" },
     @{ Id = "val_valorant_logo";  Uuid = "0a6db78c-48b9-a32d-c47a-82be597584c1"; Name = "无畏契约";       Color = "0xFF4655" },
-    @{ Id = "val_wingman_dance";  Uuid = "711fed4a-4ef5-3a31-1763-af96caec4d38"; Name = "皮蛋萌舞";       Color = "0xA855F7" },
-    @{ Id = "val_good_boy";       Uuid = "d39fbf07-4088-062a-1bbd-8bb229fd77b2"; Name = "乖狗狗";         Color = "0x17E5B4" },
-    @{ Id = "val_cool_explosion"; Uuid = "2571e046-4a62-7b64-1a24-3bb06c4562e1"; Name = "勿看爆炸";       Color = "0xF97316" },
+    @{ Id = "val_wingman_dance";  Uuid = "711fed4a-4ef5-3a31-1763-af96caec4d38"; Name = "皮蛋萌舞";       Color = "0xA855F7"; HasGif = $true },
+    @{ Id = "val_good_boy";       Uuid = "d39fbf07-4088-062a-1bbd-8bb229fd77b2"; Name = "乖狗狗";         Color = "0x17E5B4"; HasGif = $true },
+    @{ Id = "val_cool_explosion"; Uuid = "2571e046-4a62-7b64-1a24-3bb06c4562e1"; Name = "勿看爆炸";       Color = "0xF97316"; HasGif = $true },
     @{ Id = "val_box_cat";        Uuid = "ce53f1eb-433e-bef9-fb3b-25811fd9cdf2"; Name = "纸箱小猫";       Color = "0xFBBF24" }
 )
 
@@ -32,5 +32,12 @@ foreach ($item in $Curated) {
     Invoke-WebRequest -Uri $url -OutFile $dst -TimeoutSec 20
     $sizeKb = [Math]::Round((Get-Item $dst).Length / 1KB, 1)
     Write-Host "  [OK] $($item.Id).png ($($item.Name)) - ${sizeKb} KB"
+    if ($item.HasGif) {
+        $gifUrl = "https://media.valorant-api.com/sprays/$($item.Uuid)/animation.gif"
+        $gifDst = Join-Path $OutDir "$($item.Id).gif"
+        Invoke-WebRequest -Uri $gifUrl -OutFile $gifDst -TimeoutSec 20
+        $gifKb = [Math]::Round((Get-Item $gifDst).Length / 1KB, 1)
+        Write-Host "  [OK] $($item.Id).gif (animated) - ${gifKb} KB"
+    }
 }
 Write-Host "Done!"

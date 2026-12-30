@@ -53,6 +53,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub colorblind_pings: bool,
     #[serde(default)]
+    pub keep_last_ping: bool,
+    #[serde(default)]
     pub theme_mode: UiThemeMode,
     #[serde(default)]
     pub show_wheel_labels: bool,
@@ -105,6 +107,7 @@ impl Default for AppConfig {
             muted: false,
             tick_sound: true,
             colorblind_pings: false,
+            keep_last_ping: false,
             theme_mode: UiThemeMode::Light,
             show_wheel_labels: false,
             launch_at_startup: false,

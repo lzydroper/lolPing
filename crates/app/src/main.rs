@@ -1,3 +1,4 @@
+mod anim_gfx;
 mod overlay;
 mod settings;
 mod state;
@@ -16,7 +17,10 @@ use gpui_kit::{
 };
 use lolping_core::config::UiThemeMode;
 use lolping_core::input_sm::SmAction;
-use lolping_win_hook::{apply_overlay_window_styles, query_displays, DisplayInfo, HookHandle};
+use lolping_win_hook::{
+    apply_overlay_window_styles, hide_window, query_displays, show_window_and_focus, DisplayInfo,
+    HookHandle, SingleInstanceGuard,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::overlay::OverlayView;
@@ -40,6 +44,20 @@ fn find_icon_path() -> Option<PathBuf> {
 
 fn main() {
     let smoke_test = std::env::args().any(|a| a == "--smoke-test");
+    let start_hidden = std::env::args().any(|a| a == "--hidden");
+
+    // Single-instance guard: second launch brings the existing Settings window to front and exits.
+    let _single_instance = if !smoke_test {
+        match SingleInstanceGuard::acquire_or_activate_existing() {
+            Some(g) => Some(g),
+            None => {
+                println!("[lolPing] Already running — activated existing window.");
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     let mut displays = query_displays();
     if displays.is_empty() {
@@ -182,20 +200,38 @@ fn main() {
                         height: px(690.0),
                     },
                 })),
-                focus: !smoke_test,
-                show: true,
+                focus: !smoke_test && !start_hidden,
+                show: !start_hidden,
                 kind: WindowKind::Normal,
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..TitleBar::window_options()
             };
 
             let shared_settings = Arc::clone(&shared_for_app);
-            let settings_task = cx.open_window(settings_opts, move |_window, cx| {
+            let settings_hwnd_slot: Arc<Mutex<Option<isize>>> = Arc::new(Mutex::new(None));
+            let settings_hwnd_for_open = Arc::clone(&settings_hwnd_slot);
+            let settings_task = cx.open_window(settings_opts, move |window, cx| {
+                if let Ok(handle) = HasWindowHandle::window_handle(window) {
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        let hwnd = win32.hwnd.get();
+                        if let Ok(mut slot) = settings_hwnd_for_open.lock() {
+                            *slot = Some(hwnd);
+                        }
+                        if !smoke_test {
+                            // Closing the Settings window hides it to the system tray instead of exiting.
+                            window.on_window_should_close(cx, move |_, _| {
+                                hide_window(hwnd);
+                                false
+                            });
+                        }
+                    }
+                }
                 cx.new(|_| SettingsView::new(Arc::clone(&shared_settings)))
             });
 
             let shared_loop = Arc::clone(&shared_for_app);
             let hook_loop = hook.clone();
+            let settings_hwnd_loop = Arc::clone(&settings_hwnd_slot);
 
             cx.spawn(async move |cx| {
                 let mut overlay_handles: Vec<(DisplayInfo, WindowHandle<OverlayView>)> = Vec::new();
@@ -225,6 +261,7 @@ fn main() {
                 }
 
                 let start = Instant::now();
+                let mut last_display_poll = Instant::now();
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(16))
@@ -246,9 +283,15 @@ fn main() {
                     while let Ok(cmd) = tray_rx.try_recv() {
                         match cmd {
                             TrayCommand::OpenSettings => {
+                                if let Ok(slot) = settings_hwnd_loop.lock() {
+                                    if let Some(hwnd) = *slot {
+                                        show_window_and_focus(hwnd);
+                                    }
+                                }
                                 if let Some(sh) = settings_handle {
-                                    let _ = sh.update(cx, |_, window, _| {
+                                    let _ = sh.update(cx, |_, window, cx| {
                                         window.activate_window();
+                                        cx.notify();
                                     });
                                 }
                             }
@@ -256,13 +299,28 @@ fn main() {
                                 if let Ok(mut g) = shared_loop.lock() {
                                     g.enabled = !g.enabled;
                                     g.apply_config_change();
+                                    let en = g.enabled;
+                                    g.push_toast(
+                                        if en { "lolPing 已启用" } else { "lolPing 已暂停" },
+                                        if en {
+                                            "全局信号与喷漆轮盘已恢复"
+                                        } else {
+                                            "所有热键与手势已暂时退让"
+                                        },
+                                        if en { 0x34C759 } else { 0xFF9500 },
+                                    );
                                     overlay_dirty = true;
                                     settings_dirty = true;
                                 }
                             }
                             TrayCommand::ClearAllSprays => {
                                 if let Ok(mut g) = shared_loop.lock() {
-                                    let _ = g.sprays.clear_all();
+                                    let n = g.sprays.clear_all().len();
+                                    g.push_toast(
+                                        "已清空屏幕喷漆",
+                                        format!("共移除 {n} 张残留喷漆"),
+                                        0xFF4655,
+                                    );
                                     overlay_dirty = true;
                                     settings_dirty = true;
                                 }
@@ -270,6 +328,16 @@ fn main() {
                             TrayCommand::Quit => {
                                 let _ = cx.update(|cx| cx.quit());
                                 return;
+                            }
+                        }
+                    }
+
+                    // Periodically check for display hot-plug or DPI/resolution changes
+                    if last_display_poll.elapsed() >= Duration::from_secs(2) {
+                        last_display_poll = Instant::now();
+                        if let Ok(mut g) = shared_loop.lock() {
+                            if g.sync_displays_if_changed() {
+                                overlay_dirty = true;
                             }
                         }
                     }

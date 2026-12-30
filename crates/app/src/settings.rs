@@ -20,7 +20,8 @@ use lolping_core::wheel::{
     SlotAction, SubWheelOpenMode, WheelCommand, WheelDef, WheelId, WheelSlot,
 };
 use lolping_win_hook::{
-    list_running_apps, pick_image_file_dialog, CaptureEvent, CaptureOptions,
+    is_launch_at_startup_enabled, list_running_apps, pick_image_file_dialog, set_launch_at_startup,
+    CaptureEvent, CaptureOptions,
 };
 
 use crate::state::{
@@ -932,6 +933,8 @@ impl SettingsView {
         let enabled = st.enabled;
         let pause_fs = st.config.pause_in_fullscreen;
         let colorblind = st.config.colorblind_pings;
+        let keep_last = st.config.keep_last_ping;
+        let launch_startup = is_launch_at_startup_enabled();
         let show_labels = st.config.show_wheel_labels;
         let theme_mode = st.config.theme_mode;
         let tick_sound = st.config.tick_sound;
@@ -999,6 +1002,32 @@ impl SettingsView {
                                     if let Ok(mut g) = this.shared.lock() {
                                         g.config.pause_in_fullscreen = *checked;
                                         g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row(
+                            "开机自动启动（静默驻留托盘）",
+                            Some("登录 Windows 后自动在系统托盘后台启动，不弹出设置窗口；关闭窗口默认缩进托盘"),
+                            p,
+                        )
+                        .child(
+                            Switch::new("sw-startup")
+                                .checked(launch_startup)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        match set_launch_at_startup(*checked) {
+                                            Ok(()) => {
+                                                g.config.launch_at_startup = *checked;
+                                                g.apply_config_change();
+                                            }
+                                            Err(err) => {
+                                                g.config_notice = Some(err);
+                                            }
+                                        }
                                     }
                                     cx.notify();
                                 })),
@@ -1224,6 +1253,25 @@ impl SettingsView {
                                     cx.notify();
                                 }),
                             )),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row(
+                            "保留最后一个信号",
+                            Some("最新打出的信号不会自动消失，一直钉在屏幕上直到下一次打信号或暂停"),
+                            p,
+                        )
+                        .child(
+                            Switch::new("sw-keep-last")
+                                .checked(keep_last)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.keep_last_ping = *checked;
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                     )
                     .child(self.mac_divider(p))
                     .child(

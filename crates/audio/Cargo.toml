@@ -5,4 +5,5 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+opus-decoder = "0.1"
 rodio = "0.23"

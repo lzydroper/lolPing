@@ -12,9 +12,10 @@ use lolping_core::config::CustomSprayItem;
 use lolping_core::wheel::{SlotAction, WheelDef};
 use lolping_win_hook::DisplayInfo;
 
+use crate::anim_gfx::AnimGfxCache;
 use crate::state::{
-    resolve_ping_texture, resolve_slot_icon, resolve_spray_image, slot_display_name, AppState,
-    SPRAY_POP_ANIM_MS,
+    resolve_ping_texture, resolve_slot_icon, resolve_spray_anim_image, slot_display_name,
+    ActiveEmote, ActivePing, ActiveToast, AppState, SPRAY_POP_ANIM_MS,
 };
 use crate::wheel_gfx::WheelGfxCache;
 
@@ -79,6 +80,7 @@ pub struct OverlayView {
     pub display: DisplayInfo,
     pub shared: Arc<Mutex<AppState>>,
     pub gfx: WheelGfxCache,
+    pub anims: AnimGfxCache,
     last_open_sig: Option<(usize, String)>,
     opened_at: Instant,
 }
@@ -89,6 +91,7 @@ impl OverlayView {
             display,
             shared,
             gfx: WheelGfxCache::default(),
+            anims: AnimGfxCache::default(),
             last_open_sig: None,
             opened_at: Instant::now(),
         }
@@ -379,12 +382,69 @@ impl Render for OverlayView {
         }
 
         let now_ms = guard.now_ms();
+        let mist_override = guard.config.spray.mist_color;
+        let assets_dir = guard.assets_dir.clone();
+        let custom_sprays = guard.config.custom_sprays.clone();
+        let colorblind = guard.config.colorblind_pings;
+        let show_labels = guard.config.show_wheel_labels;
+
+        // Snapshot renderable state so we can release `guard` before mutably borrowing `self.gfx` / `self.anims`
+        let sprays_snap: Vec<_> = guard
+            .sprays
+            .items()
+            .iter()
+            .filter(|s| s.display_id == disp_id)
+            .cloned()
+            .collect();
+        let pings_for_disp: Vec<ActivePing> = guard
+            .active_pings
+            .iter()
+            .filter(|p| p.display_id == disp_id)
+            .cloned()
+            .collect();
+        let emotes_for_disp: Vec<ActiveEmote> = guard
+            .active_emotes
+            .iter()
+            .filter(|e| e.display_id == disp_id)
+            .cloned()
+            .collect();
+        let toast_snap: Option<ActiveToast> = guard
+            .active_toast
+            .as_ref()
+            .filter(|t| t.display_id == disp_id)
+            .cloned();
+        let wheel_layers: Vec<(WheelDef, (f64, f64), Option<usize>, bool, bool)> =
+            if let Some((nav_disp, nav)) = &guard.nav {
+                if *nav_disp == disp_id {
+                    let top_depth = nav.layers.len().saturating_sub(1);
+                    nav.layers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(depth_idx, layer)| {
+                            guard.catalog.get(&layer.wheel_id).map(|def| {
+                                (
+                                    def.clone(),
+                                    layer.center,
+                                    layer.hovered_slice,
+                                    depth_idx > 0,
+                                    depth_idx < top_depth,
+                                )
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+        drop(guard);
+
         let mut root = div().size_full().bg(rgba(0x00000000)).relative();
 
-        // 1. Persistent Multi-Sprays + VALORANT Aerosol Mist Burst FX (bottom-most overlay layer)
-        let mist_override = guard.config.spray.mist_color;
+        // 1. Persistent Multi-Sprays (supports animated GIF sprays!) + VALORANT Aerosol Mist Burst FX
         let mut active_mists: Vec<(f32, f32, f32, u32, f32, u64)> = Vec::new();
-        for spray in guard.sprays.items().iter().filter(|s| s.display_id == disp_id) {
+        for spray in &sprays_snap {
             let age_ms = now_ms.saturating_sub(spray.created_ms);
             if age_ms < SPRAY_POP_ANIM_MS {
                 let mist_col = match mist_override {
@@ -403,7 +463,6 @@ impl Render for OverlayView {
             }
             let scale = if age_ms < SPRAY_POP_ANIM_MS {
                 let t = (age_ms as f32) / (SPRAY_POP_ANIM_MS as f32);
-                // Crisp VALORANT stencil slap-in: 1.32 -> 0.97 -> 1.0
                 if t < 0.55 {
                     1.32 - 0.35 * (t / 0.55)
                 } else {
@@ -426,11 +485,17 @@ impl Render for OverlayView {
 
             let sz = spray.size_px * scale;
             let half = sz * 0.5;
-            let img_path = resolve_spray_image(
-                &guard.assets_dir,
-                &spray.spray_id,
-                &guard.config.custom_sprays,
-            );
+            let img_path = resolve_spray_anim_image(&assets_dir, &spray.spray_id, &custom_sprays);
+
+            let spray_img = if let Some(anim) = self.anims.get_or_load(&img_path) {
+                if let Some(frame_img) = anim.frame_at(age_ms, true) {
+                    img(frame_img).size_full().object_fit(ObjectFit::Contain)
+                } else {
+                    img(img_path).size_full().object_fit(ObjectFit::Contain)
+                }
+            } else {
+                img(img_path).size_full().object_fit(ObjectFit::Contain)
+            };
 
             root = root.child(
                 div()
@@ -440,7 +505,7 @@ impl Render for OverlayView {
                     .w(px(sz))
                     .h(px(sz))
                     .opacity((spray.opacity * fade).clamp(0.0, 1.0))
-                    .child(img(img_path).size_full().object_fit(ObjectFit::Contain)),
+                    .child(spray_img),
             );
         }
 
@@ -489,20 +554,13 @@ impl Render for OverlayView {
             );
         }
 
-        // 2. Active Animated Pings (GPU shockwave rings + overshoot pop + bob + All-In dual clash)
-        let pings_for_disp: Vec<_> = guard
-            .active_pings
-            .iter()
-            .filter(|p| p.display_id == disp_id)
-            .cloned()
-            .collect();
-
+        // 2. Active Animated Pings (GPU shockwave rings + overshoot pop + bob + All-In dual clash + keepLastPing)
         if !pings_for_disp.is_empty() {
-            let rings_data: Vec<(f32, f32, u32, f32, f32, f32)> = pings_for_disp
+            let rings_data: Vec<(f32, f32, u32, f32, f32, f32, bool)> = pings_for_disp
                 .iter()
                 .map(|p| {
                     let elapsed = p.created_at.elapsed().as_secs_f32();
-                    (p.x, p.y, p.color, p.size_px, elapsed, p.duration_s)
+                    (p.x, p.y, p.color, p.size_px, elapsed, p.duration_s, p.kept)
                 })
                 .collect();
 
@@ -511,9 +569,11 @@ impl Render for OverlayView {
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
-                            for &(x, y, col, size_px, elapsed, dur) in &rings_data {
+                            for &(x, y, col, size_px, elapsed, dur, kept) in &rings_data {
                                 let c = point(bounds.origin.x + px(x), bounds.origin.y + px(y));
-                                let fade_out = {
+                                let fade_out = if kept {
+                                    1.0
+                                } else {
                                     let tail = dur * 0.14;
                                     let rem = (dur - elapsed).max(0.0);
                                     if rem < tail {
@@ -550,13 +610,17 @@ impl Render for OverlayView {
                 let pop = pop_scale((elapsed / 0.28).clamp(0.0, 1.0));
                 let bob = ((elapsed * TAU / 1.6).sin()) * 5.0;
                 let fade = {
-                    let tail = p.duration_s * 0.14;
-                    let rem = (p.duration_s - elapsed).max(0.0);
                     let fin = (elapsed / 0.12).clamp(0.0, 1.0);
-                    let fout = if rem < tail {
-                        (rem / tail).clamp(0.0, 1.0)
-                    } else {
+                    let fout = if p.kept {
                         1.0
+                    } else {
+                        let tail = p.duration_s * 0.14;
+                        let rem = (p.duration_s - elapsed).max(0.0);
+                        if rem < tail {
+                            (rem / tail).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        }
                     };
                     fin * fout
                 };
@@ -611,13 +675,10 @@ impl Render for OverlayView {
             }
         }
 
-        // 3. Active Animated Emotes
-        for em in guard
-            .active_emotes
-            .iter()
-            .filter(|e| e.display_id == disp_id)
-        {
-            let elapsed = em.created_at.elapsed().as_secs_f32();
+        // 3. Active Animated Emotes (plays multi-frame animated WebP/GIF natively!)
+        for em in &emotes_for_disp {
+            let elapsed_ms = em.created_at.elapsed().as_millis() as u64;
+            let elapsed = elapsed_ms as f32 / 1000.0;
             let pop = pop_scale((elapsed / 0.28).clamp(0.0, 1.0));
             let bob = ((elapsed * TAU / 1.8).sin()) * 4.0;
             let fade = {
@@ -630,58 +691,97 @@ impl Render for OverlayView {
                 };
                 fin * fout
             };
-            let sz = em.size_px * pop;
+            let animated = self.anims.get_or_load(&em.img_path);
+            let is_baked_anim = animated.is_some();
+            // League baked WebP sheets include 1.25x canvas padding around 256px art
+            let sz = em.size_px * if is_baked_anim { 1.25 } else { pop };
             let half = sz * 0.5;
+
+            let emote_img = if let Some(anim) = animated {
+                if let Some(frame_img) = anim.frame_at(elapsed_ms, false) {
+                    img(frame_img).size_full().object_fit(ObjectFit::Contain)
+                } else {
+                    img(em.img_path.clone()).size_full().object_fit(ObjectFit::Contain)
+                }
+            } else {
+                img(em.img_path.clone()).size_full().object_fit(ObjectFit::Contain)
+            };
+
             root = root.child(
                 div()
                     .absolute()
                     .left(px(em.x - half))
-                    .top(px(em.y - sz * 0.55 - half + bob))
+                    .top(px(em.y - sz * 0.50 - half + if is_baked_anim { 0.0 } else { bob }))
                     .w(px(sz))
                     .h(px(sz))
                     .opacity(fade)
+                    .child(emote_img),
+            );
+        }
+
+        // 4. Floating Status Toast (bottom-right macOS frosted notification pill)
+        if let Some(toast) = toast_snap {
+            let elapsed_ms = toast.created_at.elapsed().as_millis() as f32;
+            let dur_ms = toast.duration_ms as f32;
+            let fin = (elapsed_ms / 180.0).clamp(0.0, 1.0);
+            let fout = ((dur_ms - elapsed_ms) / 260.0).clamp(0.0, 1.0);
+            let alpha = fin * fout;
+            let slide_y = (1.0 - fin) * 16.0;
+            let logo = resolve_ping_texture(&assets_dir, "generic_ping");
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .right(px(26.0))
+                    .bottom(px(56.0 - slide_y))
+                    .min_w(px(230.0))
+                    .max_w(px(360.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(rgba(0x1C1C20E6))
+                    .border_1()
+                    .border_color(rgba_with_alpha(toast.accent_rgb, 0.72))
+                    .opacity(alpha)
+                    .flex()
+                    .items_center()
+                    .gap(px(11.0))
                     .child(
-                        img(em.img_path.clone())
-                            .size_full()
+                        div()
+                            .w(px(4.0))
+                            .h(px(30.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(toast.accent_rgb)),
+                    )
+                    .child(
+                        img(logo)
+                            .w(px(26.0))
+                            .h(px(26.0))
                             .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xF5F5F7))
+                                    .child(toast.title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xAEAEB2))
+                                    .child(toast.body),
+                            ),
                     ),
             );
         }
 
-        // 4. Active Wheel & Nested Level-2 Sub-Wheel (top-most layer)
-        // Snapshot the layers so we can release the mutex before mutable access to `self.gfx`
-        let wheel_layers: Vec<(WheelDef, (f64, f64), Option<usize>, bool, bool)> =
-            if let Some((nav_disp, nav)) = &guard.nav {
-                if *nav_disp == disp_id {
-                    let top_depth = nav.layers.len().saturating_sub(1);
-                    nav.layers
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(depth_idx, layer)| {
-                            guard.catalog.get(&layer.wheel_id).map(|def| {
-                                (
-                                    def.clone(),
-                                    layer.center,
-                                    layer.hovered_slice,
-                                    depth_idx > 0,
-                                    depth_idx < top_depth,
-                                )
-                            })
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-
-        let colorblind = guard.config.colorblind_pings;
-        let show_labels = guard.config.show_wheel_labels;
-        let assets_dir = guard.assets_dir.clone();
-        let custom_sprays = guard.config.custom_sprays.clone();
-        drop(guard);
-
+        // 5. Active Wheel & Nested Level-2 Sub-Wheel (top-most layer)
         for (def, center, hovered, is_sub, dimmed) in wheel_layers {
             let (sc, al) = if dimmed {
                 (1.0, 1.0)

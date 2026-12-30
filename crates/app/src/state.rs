@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lolping_audio::SoundBank;
 use lolping_core::catalog::{
@@ -11,11 +11,15 @@ use lolping_core::config::{AppConfig, CustomSprayItem};
 use lolping_core::input_sm::{InputConfig, SmAction};
 use lolping_core::spray::SprayQueue;
 use lolping_core::wheel::{NavEvent, SlotAction, WheelCatalog, WheelCommand, WheelNavigator};
-use lolping_win_hook::{raise_overlay_topmost, DisplayInfo, HookHandle, HookLatencyStats};
+use lolping_win_hook::{
+    park_overlay_window, query_displays, raise_overlay_topmost, unpark_overlay_window, DisplayInfo,
+    HookHandle, HookLatencyStats,
+};
 
 pub const MAX_ACTIVE_PINGS: usize = 60;
 pub const MAX_ACTIVE_EMOTES: usize = 12;
 pub const SPRAY_POP_ANIM_MS: u64 = 320;
+pub const IDLE_PARK_MS: u64 = 250;
 
 #[derive(Debug, Clone)]
 pub struct ActivePing {
@@ -27,7 +31,18 @@ pub struct ActivePing {
     pub duration_s: f32,
     pub art_paths: Vec<PathBuf>,
     pub is_allin: bool,
+    pub kept: bool,
     pub created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveToast {
+    pub display_id: u32,
+    pub title: String,
+    pub body: String,
+    pub accent_rgb: u32,
+    pub created_at: Instant,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +94,40 @@ pub fn resolve_emote_image(assets_dir: &Path, slug: &str) -> PathBuf {
         return webp;
     }
     resolve_ping_texture(assets_dir, FALLBACK_TEXTURE)
+}
+
+/// Prefers the baked animated `.webp` for on-screen emote playback, falling back to `.png`.
+pub fn resolve_emote_anim_image(assets_dir: &Path, slug: &str) -> PathBuf {
+    let webp = assets_dir.join("emotes").join(format!("{slug}.webp"));
+    if webp.exists() {
+        return webp;
+    }
+    resolve_emote_image(assets_dir, slug)
+}
+
+/// Prefers animated `.gif` for on-screen VALORANT spray playback when bundled, falling back to `.png`.
+pub fn resolve_spray_anim_image(
+    assets_dir: &Path,
+    spray_id: &str,
+    custom_sprays: &[CustomSprayItem],
+) -> PathBuf {
+    if let Some(c) = custom_sprays.iter().find(|s| s.id == spray_id) {
+        let p = PathBuf::from(&c.file_path);
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Some(b) = builtin_spray_by_id(spray_id) {
+        let png = assets_dir.join(b.asset_rel);
+        let gif = png.with_extension("gif");
+        if gif.exists() {
+            return gif;
+        }
+        if png.exists() {
+            return png;
+        }
+    }
+    resolve_spray_image(assets_dir, spray_id, custom_sprays)
 }
 
 pub fn resolve_spray_image(
@@ -161,9 +210,12 @@ pub struct AppState {
     pub displays: Vec<DisplayInfo>,
     pub overlay_hwnds: HashMap<u32, isize>,
     pub overlay_ex_style: String,
+    pub idle_since: HashMap<u32, Instant>,
+    pub parked_displays: HashSet<u32>,
     pub nav: Option<(u32, WheelNavigator)>, // (display_id, navigator)
     pub active_pings: Vec<ActivePing>,
     pub active_emotes: Vec<ActiveEmote>,
+    pub active_toast: Option<ActiveToast>,
     pub sprays: SprayQueue,
     pub sound_bank: SoundBank,
     pub hook: Option<Arc<HookHandle>>,
@@ -202,9 +254,12 @@ impl AppState {
             displays,
             overlay_hwnds: HashMap::new(),
             overlay_ex_style: "pending".into(),
+            idle_since: HashMap::new(),
+            parked_displays: HashSet::new(),
             nav: None,
             active_pings: Vec::new(),
             active_emotes: Vec::new(),
+            active_toast: None,
             sprays: SprayQueue::new(),
             sound_bank,
             hook: None,
@@ -235,6 +290,9 @@ impl AppState {
     pub fn apply_config_change(&mut self) {
         self.config = self.config.clone().normalized();
         self.catalog = self.config.catalog();
+        if !self.config.keep_last_ping || !self.enabled {
+            self.unkeep_all_pings();
+        }
         let _ = self.sprays.enforce_cap(self.config.spray.max_sprays);
         if let Some(h) = &self.hook {
             h.update_config(self.input_config());
@@ -243,6 +301,52 @@ impl AppState {
             Ok(()) => self.config_notice = None,
             Err(e) => self.config_notice = Some(format!("保存配置失败: {e}")),
         }
+    }
+
+    pub fn unkeep_all_pings(&mut self) {
+        for p in &mut self.active_pings {
+            p.kept = false;
+        }
+    }
+
+    pub fn primary_display_id(&self) -> u32 {
+        self.displays
+            .iter()
+            .find(|d| d.primary)
+            .map(|d| d.index)
+            .unwrap_or_else(|| self.displays.first().map(|d| d.index).unwrap_or(1))
+    }
+
+    pub fn push_toast(&mut self, title: impl Into<String>, body: impl Into<String>, accent_rgb: u32) {
+        let disp_id = self.primary_display_id();
+        self.ensure_overlay_visible(disp_id);
+        self.active_toast = Some(ActiveToast {
+            display_id: disp_id,
+            title: title.into(),
+            body: body.into(),
+            accent_rgb,
+            created_at: Instant::now(),
+            duration_ms: 1900,
+        });
+    }
+
+    /// Re-queries Windows monitors and updates overlay bounds if display metrics or DPI changed.
+    pub fn sync_displays_if_changed(&mut self) -> bool {
+        let fresh = query_displays();
+        if fresh.is_empty() || fresh == self.displays {
+            return false;
+        }
+        self.displays = fresh;
+        for disp in &self.displays {
+            if let Some(&hwnd) = self.overlay_hwnds.get(&disp.index) {
+                if self.parked_displays.contains(&disp.index) {
+                    park_overlay_window(hwnd, disp, &self.displays);
+                } else {
+                    unpark_overlay_window(hwnd, disp);
+                }
+            }
+        }
+        true
     }
 
     pub fn display_at_phys(&self, px_x: i32, px_y: i32) -> &DisplayInfo {
@@ -278,10 +382,40 @@ impl AppState {
         let _ = self.sound_bank.play(key, vol);
     }
 
-    pub fn raise_overlay(&self, display_id: u32) {
+    pub fn ensure_overlay_visible(&mut self, display_id: u32) {
+        self.idle_since.remove(&display_id);
         if let Some(&hwnd) = self.overlay_hwnds.get(&display_id) {
+            if self.parked_displays.remove(&display_id) {
+                if let Some(disp) = self.display_by_id(display_id) {
+                    unpark_overlay_window(hwnd, disp);
+                    return;
+                }
+            }
             raise_overlay_topmost(hwnd);
         }
+    }
+
+    pub fn is_display_empty(&self, display_id: u32) -> bool {
+        if self.nav.as_ref().is_some_and(|(d, _)| *d == display_id) {
+            return false;
+        }
+        if self.active_pings.iter().any(|p| p.display_id == display_id) {
+            return false;
+        }
+        if self.active_emotes.iter().any(|e| e.display_id == display_id) {
+            return false;
+        }
+        if self
+            .active_toast
+            .as_ref()
+            .is_some_and(|t| t.display_id == display_id)
+        {
+            return false;
+        }
+        if self.sprays.items().iter().any(|s| s.display_id == display_id) {
+            return false;
+        }
+        true
     }
 
     /// True whenever continuous animation frames are needed (0% GPU idle when false!).
@@ -295,14 +429,31 @@ impl AppState {
         if self.active_emotes.iter().any(|e| e.display_id == display_id) {
             return true;
         }
+        if self
+            .active_toast
+            .as_ref()
+            .is_some_and(|t| t.display_id == display_id)
+        {
+            return true;
+        }
         let now = self.now_ms();
-        self.sprays
-            .items()
-            .iter()
-            .any(|s| s.display_id == display_id && now.saturating_sub(s.created_ms) < SPRAY_POP_ANIM_MS)
+        self.sprays.items().iter().any(|s| {
+            if s.display_id != display_id {
+                return false;
+            }
+            if now.saturating_sub(s.created_ms) < SPRAY_POP_ANIM_MS {
+                return true;
+            }
+            // Keep VSync alive for animated GIF sprays
+            let p = resolve_spray_anim_image(&self.assets_dir, &s.spray_id, &self.config.custom_sprays);
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"))
+        })
     }
 
-    /// Prunes expired pings, emotes, and sprays. Returns true if anything changed.
+    /// Prunes expired pings, emotes, toasts, and sprays, and parks idle overlays (250ms IdleWatch)
+    /// so screenshot tools pass right through when nothing is on screen.
     pub fn tick(&mut self) -> bool {
         let mut dirty = false;
         let now = self.now_ms();
@@ -318,7 +469,7 @@ impl AppState {
 
         let prev_pings = self.active_pings.len();
         self.active_pings
-            .retain(|p| p.created_at.elapsed().as_secs_f32() < p.duration_s);
+            .retain(|p| p.kept || p.created_at.elapsed().as_secs_f32() < p.duration_s);
         if self.active_pings.len() != prev_pings {
             dirty = true;
         }
@@ -330,8 +481,38 @@ impl AppState {
             dirty = true;
         }
 
+        if let Some(t) = &self.active_toast {
+            if t.created_at.elapsed().as_millis() as u64 >= t.duration_ms {
+                self.active_toast = None;
+                dirty = true;
+            }
+        }
+
         if !self.sprays.tick(now).is_empty() {
             dirty = true;
+        }
+
+        // IdleWatch: park empty overlays after 250ms so QQ/WeChat/Snipping Tool ignore them
+        let disp_ids: Vec<u32> = self.displays.iter().map(|d| d.index).collect();
+        for disp_id in disp_ids {
+            if self.is_display_empty(disp_id) {
+                if !self.parked_displays.contains(&disp_id) {
+                    let since = *self.idle_since.entry(disp_id).or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(IDLE_PARK_MS) {
+                        if let (Some(&hwnd), Some(disp)) =
+                            (self.overlay_hwnds.get(&disp_id), self.display_by_id(disp_id))
+                        {
+                            park_overlay_window(hwnd, disp, &self.displays);
+                            self.parked_displays.insert(disp_id);
+                        }
+                    }
+                }
+            } else {
+                self.idle_since.remove(&disp_id);
+                if self.parked_displays.contains(&disp_id) {
+                    self.ensure_overlay_visible(disp_id);
+                }
+            }
         }
 
         dirty
@@ -377,8 +558,9 @@ impl AppState {
         let now = self.now_ms();
         match action {
             SmAction::WheelOpen { wheel_id, x, y } => {
+                self.sync_displays_if_changed();
                 let disp = self.display_at_phys(x, y).clone();
-                self.raise_overlay(disp.index);
+                self.ensure_overlay_visible(disp.index);
                 let pt = Self::phys_to_local(&disp, x, y);
                 self.last_cursor = pt;
                 self.nav = Some((disp.index, WheelNavigator::open(wheel_id.clone(), pt)));
@@ -443,16 +625,41 @@ impl AppState {
                     self.play_sound("sound:SRP_6", 0.8);
                 }
                 self.last_event = format!("一键清屏：清除 {n} 张喷漆");
+                self.push_toast(
+                    "已清空屏幕喷漆",
+                    if n > 0 {
+                        format!("共移除 {n} 张残留喷漆")
+                    } else {
+                        "当前屏幕没有残留喷漆".into()
+                    },
+                    0xFF4655,
+                );
             }
             SmAction::Toggled { enabled } => {
                 self.enabled = enabled;
                 self.nav = None;
+                if !enabled {
+                    self.unkeep_all_pings();
+                }
                 self.play_sound(&format!("sound:{TICK_SOUND}"), 0.6);
                 self.last_event = if enabled {
                     "全局已启用".into()
                 } else {
                     "全局已暂停".into()
                 };
+                self.push_toast(
+                    if enabled {
+                        "lolPing 已启用"
+                    } else {
+                        "lolPing 已暂停"
+                    },
+                    if enabled {
+                        "全局信号与喷漆轮盘已恢复"
+                    } else {
+                        "所有热键与手势已暂时退让"
+                    },
+                    if enabled { 0x34C759 } else { 0xFF9500 },
+                );
             }
         }
     }
@@ -522,7 +729,7 @@ impl AppState {
         display_id: u32,
         anchor: (f64, f64),
     ) {
-        self.raise_overlay(display_id);
+        self.ensure_overlay_visible(display_id);
         let now = self.now_ms();
         match action {
             SlotAction::Ping { ping_id } => {
@@ -534,6 +741,9 @@ impl AppState {
                         .map(|n| resolve_ping_texture(&self.assets_dir, n))
                         .collect();
                     let is_allin = art_paths.len() == 2;
+                    if self.config.keep_last_ping {
+                        self.unkeep_all_pings();
+                    }
                     if self.active_pings.len() >= MAX_ACTIVE_PINGS {
                         self.active_pings.remove(0);
                     }
@@ -546,6 +756,7 @@ impl AppState {
                         duration_s: self.config.ping_duration_s,
                         art_paths,
                         is_allin,
+                        kept: self.config.keep_last_ping,
                         created_at: Instant::now(),
                     });
                     self.play_sound(&format!("sound:{}", def.sound), 1.0);
@@ -553,7 +764,7 @@ impl AppState {
                 }
             }
             SlotAction::Emote { emote_ref } => {
-                let img_path = resolve_emote_image(&self.assets_dir, &emote_ref);
+                let img_path = resolve_emote_anim_image(&self.assets_dir, &emote_ref);
                 if self.active_emotes.len() >= MAX_ACTIVE_EMOTES {
                     self.active_emotes.remove(0);
                 }
@@ -600,15 +811,30 @@ impl AppState {
                         self.play_sound("sound:SRP_6", 0.8);
                     }
                     self.last_event = format!("轮盘命令：清除 {n} 张喷漆");
+                    self.push_toast(
+                        "已清空屏幕喷漆",
+                        format!("共移除 {n} 张残留喷漆"),
+                        0xFF4655,
+                    );
                 }
                 WheelCommand::ToggleMute => {
                     self.config.muted = !self.config.muted;
                     self.apply_config_change();
                     self.last_event = if self.config.muted { "已静音".into() } else { "已取消静音".into() };
+                    self.push_toast(
+                        if self.config.muted { "已静音" } else { "已取消静音" },
+                        "可在设置页调整主音量",
+                        0x007AFF,
+                    );
                 }
                 WheelCommand::ToggleEnabled => {
                     self.enabled = !self.enabled;
                     self.apply_config_change();
+                    self.push_toast(
+                        if self.enabled { "lolPing 已启用" } else { "lolPing 已暂停" },
+                        "可在系统托盘或热键随时切换",
+                        if self.enabled { 0x34C759 } else { 0xFF9500 },
+                    );
                 }
             },
             SlotAction::Empty | SlotAction::SubWheel { .. } => {}

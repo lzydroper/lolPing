@@ -12,3 +12,5 @@ gpui-base = { opt-level = 3 }
 gpui-fast = { opt-level = 3 }
 gpui-component = { opt-level = 3 }
 gpui-kit = { opt-level = 3 }
+opus-decoder = { opt-level = 3, overflow-checks = false }
+image = { opt-level = 3 }
