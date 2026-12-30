@@ -389,8 +389,8 @@ impl InputStateMachine {
     }
 
     fn flush_held_back(&mut self, next_vk: u32, res: &mut StepResult) {
-        if let Some(hb) = self.held_back_vk.take() {
-            if hb != vk::CAPITAL {
+        if let Some(hb) = self.held_back_vk.take()
+            && hb != vk::CAPITAL {
                 res.injects.push(InjectEvent::KeyDown(hb));
                 self.swallowed_key_ups.remove(&hb);
                 self.typed_vk = Some(hb);
@@ -398,7 +398,6 @@ impl InputStateMachine {
                 res.injects.push(InjectEvent::KeyDown(next_vk));
                 res.swallow = true;
             }
-        }
     }
 
     fn find_best_chord_binding<F>(&self, predicate: F) -> Option<usize>
@@ -434,8 +433,8 @@ impl InputStateMachine {
         }
 
         // 1. ToggleEnabled instant hotkey works even when disabled or in a skipped app.
-        if !repeat {
-            if let Some(idx) = self.find_best_chord_binding(|b, mods| match (&b.target, &b.trigger) {
+        if !repeat
+            && let Some(idx) = self.find_best_chord_binding(|b, mods| match (&b.target, &b.trigger) {
                 (BindingTarget::ToggleEnabled, TriggerMode::InstantHotkey { chord })
                     if chord.key == Some(code) && chord.mods.matches_exact(mods) =>
                 {
@@ -456,7 +455,6 @@ impl InputStateMachine {
                 });
                 return;
             }
-        }
 
         // 2. If wheel is open, check cancel key or KeyToggle confirm.
         if let GestureState::WheelOpen {
@@ -475,8 +473,8 @@ impl InputStateMachine {
             }
             if !repeat && matches!(kind, ActiveTriggerKind::KeyToggle { .. }) {
                 let b = &self.cfg.bindings[*binding_idx];
-                if let TriggerMode::KeyToggle { chord, .. } = &b.trigger {
-                    if chord.key == Some(code) && chord.mods.matches_exact(self.mods_down()) {
+                if let TriggerMode::KeyToggle { chord, .. } = &b.trigger
+                    && chord.key == Some(code) && chord.mods.matches_exact(self.mods_down()) {
                         self.state = GestureState::Idle;
                         self.swallowed_key_ups.insert(code);
                         self.mark_swallow_menu();
@@ -487,7 +485,6 @@ impl InputStateMachine {
                         });
                         return;
                     }
-                }
             }
         }
 
@@ -496,8 +493,8 @@ impl InputStateMachine {
         }
 
         // 3. Check InstantHotkey bindings (QuickAction, ClearAllSprays).
-        if !repeat {
-            if let Some(idx) = self.find_best_chord_binding(|b, mods| match &b.trigger {
+        if !repeat
+            && let Some(idx) = self.find_best_chord_binding(|b, mods| match &b.trigger {
                 TriggerMode::InstantHotkey { chord }
                     if !matches!(b.target, BindingTarget::ToggleEnabled)
                         && chord.key == Some(code)
@@ -528,7 +525,6 @@ impl InputStateMachine {
                 }
                 return;
             }
-        }
 
         // 4. Check KeyHold / KeyToggle wheel-open bindings.
         if matches!(self.state, GestureState::Idle) && !repeat {
@@ -627,8 +623,8 @@ impl InputStateMachine {
         } = self.state
         {
             let b = &self.cfg.bindings[binding_idx];
-            if let TriggerMode::KeyHold { chord } = &b.trigger {
-                if chord.involves_vk(code) {
+            if let TriggerMode::KeyHold { chord } = &b.trigger
+                && chord.involves_vk(code) {
                     self.state = GestureState::Idle;
                     self.mark_swallow_menu();
                     res.actions.push(SmAction::WheelRelease {
@@ -636,7 +632,6 @@ impl InputStateMachine {
                         y: self.last_y,
                     });
                 }
-            }
         }
 
         // If PendingDrag was using this key and trigger key was released early, treat as short click.
@@ -714,8 +709,8 @@ impl InputStateMachine {
                 res.swallow = true;
                 return;
             }
-            if let ActiveTriggerKind::KeyToggle { confirm_button } = kind {
-                if btn == confirm_button {
+            if let ActiveTriggerKind::KeyToggle { confirm_button } = kind
+                && btn == confirm_button {
                     self.state = GestureState::Idle;
                     self.swallowed_mouse_ups.insert(btn);
                     self.mark_swallow_menu();
@@ -723,7 +718,6 @@ impl InputStateMachine {
                     res.actions.push(SmAction::WheelRelease { x: ev.x, y: ev.y });
                     return;
                 }
-            }
             return;
         }
 
@@ -760,11 +754,10 @@ impl InputStateMachine {
         // Consume held-back bare custom key if this trigger belongs to it.
         match &self.cfg.bindings[binding_idx].trigger {
             TriggerMode::KeyDrag { chord, .. } | TriggerMode::KeyClick { chord, .. } => {
-                if let Some(k) = chord.key {
-                    if self.held_back_vk == Some(k) {
+                if let Some(k) = chord.key
+                    && self.held_back_vk == Some(k) {
                         self.held_back_vk = None;
                     }
-                }
             }
             _ => {}
         }

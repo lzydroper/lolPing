@@ -295,11 +295,11 @@ impl WheelNavigator {
             });
             self.pending_subwheel = None;
 
-            if depth < MAX_WHEEL_DEPTH {
-                if let Some(idx) = new_slice {
-                    if let Some(slot) = def.slots.get(idx) {
-                        if let SlotAction::SubWheel { wheel_id, open_mode } = &slot.action {
-                            if catalog.get(wheel_id).is_some() {
+            if depth < MAX_WHEEL_DEPTH
+                && let Some(idx) = new_slice
+                    && let Some(slot) = def.slots.get(idx)
+                        && let SlotAction::SubWheel { wheel_id, open_mode } = &slot.action
+                            && catalog.get(wheel_id).is_some() {
                                 let outer = def.outer_radius_px() as f64;
                                 let (deadline, push_r) = match *open_mode {
                                     SubWheelOpenMode::HoverDwell { ms } => (Some(now_ms + ms), None),
@@ -317,15 +317,11 @@ impl WheelNavigator {
                                     push_radius_px: push_r,
                                 });
                             }
-                        }
-                    }
-                }
-            }
         }
 
         // Check immediate OuterPush trigger.
-        if let Some(pending) = &self.pending_subwheel {
-            if pending.push_radius_px.is_some_and(|r| dist >= r) {
+        if let Some(pending) = &self.pending_subwheel
+            && pending.push_radius_px.is_some_and(|r| dist >= r) {
                 let target = pending.target_wheel.clone();
                 self.open_subwheel(target.clone(), cursor);
                 events.push(NavEvent::SubWheelOpened {
@@ -333,7 +329,6 @@ impl WheelNavigator {
                     center: cursor,
                 });
             }
-        }
 
         events
     }
@@ -341,8 +336,8 @@ impl WheelNavigator {
     /// Evaluates dwell timer for pending sub-wheel expansion.
     pub fn on_tick(&mut self, cursor: (f64, f64), now_ms: u64) -> Vec<NavEvent> {
         let mut events = Vec::new();
-        if let Some(pending) = &self.pending_subwheel {
-            if pending.dwell_deadline_ms.is_some_and(|d| now_ms >= d) {
+        if let Some(pending) = &self.pending_subwheel
+            && pending.dwell_deadline_ms.is_some_and(|d| now_ms >= d) {
                 let target = pending.target_wheel.clone();
                 self.open_subwheel(target.clone(), cursor);
                 events.push(NavEvent::SubWheelOpened {
@@ -350,7 +345,6 @@ impl WheelNavigator {
                     center: cursor,
                 });
             }
-        }
         events
     }
 

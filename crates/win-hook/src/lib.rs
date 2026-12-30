@@ -72,15 +72,46 @@ struct ActiveCapture {
     pending_non_mod_vk: Option<u32>,
 }
 
+/// Custom message posted to the tray message window by a second instance to open Settings.
+pub const WM_TRAY_ACTIVATE_SETTINGS: u32 = WM_APP + 11;
+/// Win32 class name shared between `TrayHandle` and `SingleInstanceGuard`.
+pub const TRAY_WINDOW_CLASS: &str = "LolPingRustTrayWindow";
+
+type CaptureRequest = (CaptureOptions, Sender<CaptureEvent>);
+type PendingCaptureSlot = Arc<Mutex<Option<Option<CaptureRequest>>>>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayInfo {
+    /// Stable display identifier derived from Win32 `MONITORINFOEXW::szDevice` (does not shift on hot-plug).
     pub index: u32,
+    pub device_name: String,
     pub phys_x: i32,
     pub phys_y: i32,
     pub phys_w: i32,
     pub phys_h: i32,
     pub scale: f32,
     pub primary: bool,
+}
+
+fn stable_display_id(device_name: &str, fallback_idx: u32) -> u32 {
+    if let Some(num) = device_name
+        .rsplit("DISPLAY")
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+    {
+        return num;
+    }
+    if device_name.is_empty() {
+        return fallback_idx.max(1);
+    }
+    // Deterministic FNV-1a 32-bit hash (kept >= 100 so it never collides with DISPLAY1..DISPLAY99)
+    let mut h: u32 = 2_166_136_261;
+    for b in device_name.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(16_777_619);
+    }
+    100 + (h % 1_000_000)
 }
 
 impl DisplayInfo {
@@ -113,8 +144,20 @@ pub fn query_displays() -> Vec<DisplayInfo> {
             let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
             let r = info.monitorInfo.rcMonitor;
             let primary = (info.monitorInfo.dwFlags & 1) != 0;
+            let end = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let device_name = String::from_utf16_lossy(&info.szDevice[..end]);
+            let fallback_idx = list.len() as u32 + 1;
+            let mut id = stable_display_id(&device_name, fallback_idx);
+            while list.iter().any(|d| d.index == id) {
+                id = id.wrapping_add(1).max(1);
+            }
             list.push(DisplayInfo {
-                index: list.len() as u32 + 1,
+                index: id,
+                device_name,
                 phys_x: r.left,
                 phys_y: r.top,
                 phys_w: r.right - r.left,
@@ -293,6 +336,16 @@ pub fn hide_window(hwnd_raw: isize) {
     }
 }
 
+/// Sets the native Win32 window title on `hwnd_raw` (used for taskbar & accessibility identification).
+pub fn set_window_title(hwnd_raw: isize, title: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SetWindowTextW(HWND(hwnd_raw as *mut _), PCWSTR(wide.as_ptr()));
+    }
+}
+
 /// Restores and activates a hidden or minimized app window.
 pub fn show_window_and_focus(hwnd_raw: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -320,7 +373,7 @@ impl SingleInstanceGuard {
         use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
         use windows::Win32::System::Threading::CreateMutexW;
         use windows::Win32::UI::WindowsAndMessaging::{
-            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
         };
 
         let name: Vec<u16> = "Local\\lolPing-rs-SingleInstance\0".encode_utf16().collect();
@@ -329,16 +382,32 @@ impl SingleInstanceGuard {
         if already {
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(handle);
-                // Try bringing existing Settings window to front
+                // Primary path: wake the existing instance via its tray message window (works even when Settings is hidden).
+                let tray_cls: Vec<u16> = TRAY_WINDOW_CLASS
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                if let Ok(tray_hwnd) = FindWindowW(PCWSTR(tray_cls.as_ptr()), PCWSTR::null())
+                    && !tray_hwnd.0.is_null()
+                {
+                    let _ = PostMessageW(
+                        Some(tray_hwnd),
+                        WM_TRAY_ACTIVATE_SETTINGS,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                    return None;
+                }
+                // Fallback path: find Settings window by Win32 title directly.
                 for title in ["lolPing 设置\0", "lolPing\0"] {
                     let wide: Vec<u16> = title.encode_utf16().collect();
-                    if let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) {
-                        if !hwnd.0.is_null() {
-                            let _ = ShowWindow(hwnd, SW_SHOW);
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
-                            let _ = SetForegroundWindow(hwnd);
-                            break;
-                        }
+                    if let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr()))
+                        && !hwnd.0.is_null()
+                    {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                        break;
                     }
                 }
             }
@@ -555,12 +624,11 @@ impl EnvironmentProbe for WinProbe {
                 return false;
             }
             // True exclusive Direct3D fullscreen app/game:
-            if let Ok(state) = SHQueryUserNotificationState() {
-                if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+            if let Ok(state) = SHQueryUserNotificationState()
+                && state == QUNS_RUNNING_D3D_FULL_SCREEN {
                     println!("[Hook] Fullscreen block: QUNS_RUNNING_D3D_FULL_SCREEN");
                     return true;
                 }
-            }
             // Maximized desktop apps (Chrome, VS Code, Electron, IDEs) with custom frameless titlebars
             // cover the full monitor when taskbar is auto-hidden — do NOT mistake them for fullscreen games!
             if IsZoomed(fg).as_bool() {
@@ -598,11 +666,10 @@ impl EnvironmentProbe for WinProbe {
             if raw == 0 {
                 return None;
             }
-            if let Ok(cache) = self.cached_fg.try_borrow() {
-                if cache.0 == raw {
+            if let Ok(cache) = self.cached_fg.try_borrow()
+                && cache.0 == raw {
                     return cache.1.clone();
                 }
-            }
             let mut pid = 0u32;
             GetWindowThreadProcessId(fg, Some(&mut pid));
             if pid == 0 {
@@ -643,7 +710,7 @@ struct HookThreadState {
     latency: LatencyTracker,
     shared_stats: Arc<Mutex<HookLatencyStats>>,
     pending_config: Arc<Mutex<Option<InputConfig>>>,
-    pending_capture: Arc<Mutex<Option<Option<(CaptureOptions, Sender<CaptureEvent>)>>>>,
+    pending_capture: PendingCaptureSlot,
     capture: Option<ActiveCapture>,
     swallowed_capture_btns: Vec<MouseButton>,
 }
@@ -800,14 +867,12 @@ fn process_hook_event(ev: InputEvent) -> bool {
         };
 
         // Keep OS mouse-button symmetry for any MouseDown swallowed during capture
-        if !ev.self_injected {
-            if let InputKind::MouseUp(btn) = ev.kind {
-                if let Some(pos) = st.swallowed_capture_btns.iter().position(|b| *b == btn) {
+        if !ev.self_injected
+            && let InputKind::MouseUp(btn) = ev.kind
+                && let Some(pos) = st.swallowed_capture_btns.iter().position(|b| *b == btn) {
                     st.swallowed_capture_btns.remove(pos);
                     return true;
                 }
-            }
-        }
 
         // Live shortcut / mouse-chord recording mode
         if !ev.self_injected && st.capture.is_some() {
@@ -871,8 +936,8 @@ fn process_hook_event(ev: InputEvent) -> bool {
                 InputKind::MouseDown(btn) => {
                     let mut finish_mouse: Option<(KeyChord, MouseButton, Sender<CaptureEvent>)> =
                         None;
-                    if let Some(cap) = st.capture.as_ref() {
-                        if cap.opts.allow_mouse {
+                    if let Some(cap) = st.capture.as_ref()
+                        && cap.opts.allow_mouse {
                             let chord = build_capture_chord(
                                 &cap.keys_down,
                                 cap.pending_non_mod_vk,
@@ -886,7 +951,6 @@ fn process_hook_event(ev: InputEvent) -> bool {
                             }
                             finish_mouse = Some((chord, btn, cap.tx.clone()));
                         }
-                    }
                     if let Some((chord, btn, tx)) = finish_mouse {
                         st.capture = None;
                         st.swallowed_capture_btns.push(btn);
@@ -911,11 +975,10 @@ fn process_hook_event(ev: InputEvent) -> bool {
             }
         }
         st.latency.record(t0);
-        if st.latency.total_samples <= 4 || st.latency.total_samples % 32 == 0 {
-            if let Ok(mut shared) = st.shared_stats.try_lock() {
+        if (st.latency.total_samples <= 4 || st.latency.total_samples % 32 == 0)
+            && let Ok(mut shared) = st.shared_stats.try_lock() {
                 *shared = st.latency.snapshot();
             }
-        }
         r.swallow
     })
 }
@@ -1004,7 +1067,7 @@ pub struct HookHandle {
     join: Option<thread::JoinHandle<()>>,
     stats: Arc<Mutex<HookLatencyStats>>,
     pending_config: Arc<Mutex<Option<InputConfig>>>,
-    pending_capture: Arc<Mutex<Option<Option<(CaptureOptions, Sender<CaptureEvent>)>>>>,
+    pending_capture: PendingCaptureSlot,
 }
 
 impl HookHandle {
@@ -1072,23 +1135,21 @@ impl HookHandle {
                                 }
                                 WM_LP_CONFIG => {
                                     HOOK_STATE.with(|cell| {
-                                        if let Some(st) = cell.borrow_mut().as_mut() {
-                                            if let Ok(mut g) = st.pending_config.lock() {
-                                                if let Some(new_cfg) = g.take() {
+                                        if let Some(st) = cell.borrow_mut().as_mut()
+                                            && let Ok(mut g) = st.pending_config.lock()
+                                                && let Some(new_cfg) = g.take() {
                                                     let r = st.sm.set_config(new_cfg);
                                                     for act in r.actions {
                                                         let _ = st.action_tx.send(act);
                                                     }
                                                 }
-                                            }
-                                        }
                                     });
                                 }
                                 WM_LP_CAPTURE => {
                                     HOOK_STATE.with(|cell| {
-                                        if let Some(st) = cell.borrow_mut().as_mut() {
-                                            if let Ok(mut g) = st.pending_capture.lock() {
-                                                if let Some(req) = g.take() {
+                                        if let Some(st) = cell.borrow_mut().as_mut()
+                                            && let Ok(mut g) = st.pending_capture.lock()
+                                                && let Some(req) = g.take() {
                                                     st.capture = req.map(|(opts, tx)| {
                                                         ActiveCapture {
                                                             opts,
@@ -1098,8 +1159,6 @@ impl HookHandle {
                                                         }
                                                     });
                                                 }
-                                            }
-                                        }
                                     });
                                 }
                                 WM_TIMER => {
@@ -1184,15 +1243,73 @@ impl HookHandle {
 
 /// Opens a native Windows file picker for PNG / WebP / GIF / JPG images.
 pub fn pick_image_file_dialog() -> Option<std::path::PathBuf> {
+    open_file_dialog_with_filter(
+        "选择信号、喷漆或表情图片",
+        "图片文件 (*.png;*.webp;*.gif;*.jpg)\0*.png;*.webp;*.gif;*.jpg\0所有文件 (*.*)\0*.*\0\0",
+    )
+}
+
+/// Opens a native Windows file picker for custom audio clips (WAV / MP3 / OGG / FLAC).
+pub fn pick_audio_file_dialog() -> Option<std::path::PathBuf> {
+    open_file_dialog_with_filter(
+        "选择自定义音效文件",
+        "音频文件 (*.wav;*.mp3;*.ogg;*.flac)\0*.wav;*.mp3;*.ogg;*.flac\0所有文件 (*.*)\0*.*\0\0",
+    )
+}
+
+/// Opens a native Windows file picker for importing either a `.zip` migration bundle or `.toml` config.
+pub fn pick_import_bundle_dialog() -> Option<std::path::PathBuf> {
+    open_file_dialog_with_filter(
+        "导入 lolPing 配置或迁移包",
+        "lolPing 配置与迁移包 (*.zip;*.toml)\0*.zip;*.toml\0迁移包 (*.zip)\0*.zip\0配置文件 (*.toml)\0*.toml\0所有文件 (*.*)\0*.*\0\0",
+    )
+}
+
+/// Opens a native Windows save dialog for exporting a `.zip` configuration migration bundle.
+pub fn pick_export_bundle_dialog(default_name: &str) -> Option<std::path::PathBuf> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut file_buf = [0u16; 1024];
+    for (dst, src) in file_buf.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = src;
+    }
+    let filter: Vec<u16> = "lolPing 迁移包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "导出 lolPing 完整迁移包\0".encode_utf16().collect();
+    let def_ext: Vec<u16> = "zip\0".encode_utf16().collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..end]);
+    (!path_str.is_empty()).then(|| std::path::PathBuf::from(path_str))
+}
+
+fn open_file_dialog_with_filter(title_str: &str, filter_str: &str) -> Option<std::path::PathBuf> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut file_buf = [0u16; 1024];
-    let filter: Vec<u16> = "图片文件 (*.png;*.webp;*.gif;*.jpg)\0*.png;*.webp;*.gif;*.jpg\0所有文件 (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let title: Vec<u16> = title_str
         .encode_utf16()
+        .chain(std::iter::once(0))
         .collect();
-    let title: Vec<u16> = "选择喷漆或表情图片\0".encode_utf16().collect();
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         lpstrFilter: PCWSTR(filter.as_ptr()),

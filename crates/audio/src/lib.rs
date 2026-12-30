@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Source};
 
 pub const MAX_CONCURRENT_VOICES: usize = 8;
 
+#[derive(Clone)]
 struct DecodedClip {
     channels: u16,
     sample_rate: u32,
@@ -65,10 +66,12 @@ impl Drop for ClipSource {
 }
 
 /// Pre-decoded in-memory sound bank backed by rodio's default OS audio mixer.
-/// All clips are decoded once on load so playback has zero disk I/O or codec latency.
+/// Supports synchronous fast loading (for tiny WAVs), parallel background warmup (for Opus emotes),
+/// and on-demand decoding (for custom user audio files or early clicks during warmup).
 pub struct SoundBank {
     sink: Option<MixerDeviceSink>,
-    clips: HashMap<String, DecodedClip>,
+    clips: Arc<RwLock<HashMap<String, DecodedClip>>>,
+    deferred: Arc<RwLock<HashMap<String, PathBuf>>>,
     active_voices: Arc<AtomicUsize>,
 }
 
@@ -87,7 +90,8 @@ impl SoundBank {
         };
         Self {
             sink,
-            clips: HashMap::new(),
+            clips: Arc::new(RwLock::new(HashMap::new())),
+            deferred: Arc::new(RwLock::new(HashMap::new())),
             active_voices: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -96,31 +100,23 @@ impl SoundBank {
         self.sink.is_some()
     }
 
+    /// Number of clips currently decoded and hot in RAM.
     pub fn loaded_count(&self) -> usize {
-        self.clips.len()
+        self.clips.read().map(|g| g.len()).unwrap_or(0)
     }
 
-    /// Loads and pre-decodes all `.wav`, `.ogg`, and `.mp3` files from `dir` under `prefix + file_stem`.
+    /// Total known clips (decoded + queued for background/on-demand decode).
+    pub fn total_known_count(&self) -> usize {
+        let loaded = self.loaded_count();
+        let pending = self.deferred.read().map(|g| g.len()).unwrap_or(0);
+        loaded + pending
+    }
+
+    /// Synchronously loads and pre-decodes all `.wav`, `.ogg`, `.mp3`, and `.flac` files in `dir`.
     pub fn load_dir(&mut self, dir: &Path, prefix: &str) -> usize {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
+        let entries = collect_audio_entries(dir, prefix);
         let mut count = 0usize;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            if !matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "wav" | "ogg" | "mp3" | "flac"
-            ) {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let key = format!("{prefix}{stem}");
+        for (key, path) in entries {
             if self.load_file(&key, &path).is_ok() {
                 count += 1;
             }
@@ -128,37 +124,92 @@ impl SoundBank {
         count
     }
 
-    pub fn load_file(&mut self, key: &str, path: &Path) -> Result<(), String> {
-        let clip = match decode_with_rodio(path) {
-            Ok(c) => c,
-            Err(rodio_err) => {
-                // Fallback to pure-Rust Ogg Opus decoder (for League bundled `assets/emotes/*.ogg`)
-                if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("ogg") || e.eq_ignore_ascii_case("opus"))
-                    .unwrap_or(false)
-                {
-                    let res = std::panic::catch_unwind(|| decode_ogg_opus(path));
-                    match res {
-                        Ok(Ok(c)) => c,
-                        Ok(Err(op_err)) => {
-                            return Err(format!("rodio: {rodio_err} | opus: {op_err}"));
+    /// Registers all audio files in `dir` immediately (sub-millisecond) and decodes them in parallel
+    /// across background worker threads so startup is never blocked by Opus decoding.
+    /// Returns the number of discovered audio files queued.
+    pub fn load_dir_background(&self, dir: &Path, prefix: &str) -> usize {
+        let entries = collect_audio_entries(dir, prefix);
+        let count = entries.len();
+        if count == 0 {
+            return 0;
+        }
+        if let Ok(mut def) = self.deferred.write() {
+            for (key, path) in &entries {
+                def.insert(key.clone(), path.clone());
+            }
+        }
+
+        let clips = Arc::clone(&self.clips);
+        let deferred = Arc::clone(&self.deferred);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        let queue = Arc::new(std::sync::Mutex::new(entries));
+
+        for idx in 0..workers {
+            let q = Arc::clone(&queue);
+            let clips_c = Arc::clone(&clips);
+            let deferred_c = Arc::clone(&deferred);
+            let _ = std::thread::Builder::new()
+                .name(format!("lolping-audio-warmup-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let next = q.lock().ok().and_then(|mut g| g.pop());
+                        let Some((key, path)) = next else {
+                            break;
+                        };
+                        let already = clips_c
+                            .read()
+                            .map(|g| g.contains_key(&key))
+                            .unwrap_or(false);
+                        if already {
+                            if let Ok(mut d) = deferred_c.write() {
+                                d.remove(&key);
+                            }
+                            continue;
                         }
-                        Err(_) => {
-                            return Err(format!("rodio: {rodio_err} | opus: decoder panic"));
+                        if let Ok(clip) = decode_audio_file(&path)
+                            && let Ok(mut g) = clips_c.write()
+                        {
+                            g.insert(key.clone(), clip);
+                        }
+                        if let Ok(mut d) = deferred_c.write() {
+                            d.remove(&key);
                         }
                     }
-                } else {
-                    return Err(rodio_err);
-                }
-            }
-        };
-        self.clips.insert(key.to_string(), clip);
+                });
+        }
+
+        count
+    }
+
+    /// Loads (or replaces) a single clip from disk under `key`.
+    pub fn load_file(&self, key: &str, path: &Path) -> Result<(), String> {
+        let clip = decode_audio_file(path)?;
+        if let Ok(mut g) = self.clips.write() {
+            g.insert(key.to_string(), clip);
+        }
+        if let Ok(mut d) = self.deferred.write() {
+            d.remove(key);
+        }
         Ok(())
     }
 
-    /// Plays a pre-decoded clip immediately on the OS mixer at `volume` (`0.0..=1.0`).
+    /// Ensures a custom audio file is decoded and cached under its canonicalized key, then plays it.
+    pub fn play_file(&self, path: &Path, volume: f32) -> bool {
+        let key = format!("file:{}", path.to_string_lossy());
+        let has_clip = self
+            .clips
+            .read()
+            .map(|g| g.contains_key(&key))
+            .unwrap_or(false);
+        if !has_clip && self.load_file(&key, path).is_err() {
+            return false;
+        }
+        self.play(&key, volume)
+    }
+
+    /// Plays a pre-decoded (or deferred on-demand) clip immediately on the OS mixer at `volume`.
     pub fn play(&self, key: &str, volume: f32) -> bool {
         let Some(sink) = &self.sink else {
             return false;
@@ -166,7 +217,22 @@ impl SoundBank {
         if volume <= 0.001 {
             return false;
         }
-        let Some(clip) = self.clips.get(key) else {
+        let mut clip = self.clips.read().ok().and_then(|g| g.get(key).cloned());
+        if clip.is_none() {
+            let pending_path = self.deferred.read().ok().and_then(|g| g.get(key).cloned());
+            if let Some(path) = pending_path
+                && let Ok(decoded) = decode_audio_file(&path)
+            {
+                if let Ok(mut g) = self.clips.write() {
+                    g.insert(key.to_string(), decoded.clone());
+                }
+                if let Ok(mut d) = self.deferred.write() {
+                    d.remove(key);
+                }
+                clip = Some(decoded);
+            }
+        }
+        let Some(clip) = clip else {
             return false;
         };
         // Enforce MAX_CONCURRENT_VOICES cap atomically.
@@ -186,6 +252,83 @@ impl SoundBank {
         .amplify(volume.clamp(0.0, 1.5));
         sink.mixer().add(src);
         true
+    }
+}
+
+fn collect_audio_entries(dir: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "wav" | "ogg" | "mp3" | "flac"
+        ) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        out.push((format!("{prefix}{stem}"), path));
+    }
+    out
+}
+
+fn is_ogg_opus_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 64];
+    let Ok(n) = f.read(&mut header) else {
+        return false;
+    };
+    if n < 36 || &header[0..4] != b"OggS" {
+        return false;
+    }
+    header[..n].windows(8).any(|w| w == b"OpusHead")
+}
+
+fn decode_audio_file(path: &Path) -> Result<DecodedClip, String> {
+    // Fast-path Ogg Opus directly to pure-Rust Opus decoder so Symphonia never wastes time probing.
+    if is_ogg_opus_file(path) {
+        let res = std::panic::catch_unwind(|| decode_ogg_opus(path));
+        match res {
+            Ok(Ok(c)) => return Ok(c),
+            Ok(Err(op_err)) => {
+                // Fall back to rodio just in case
+                return decode_with_rodio(path)
+                    .map_err(|rodio_err| format!("opus: {op_err} | rodio: {rodio_err}"));
+            }
+            Err(_) => {
+                return decode_with_rodio(path)
+                    .map_err(|rodio_err| format!("opus: decoder panic | rodio: {rodio_err}"));
+            }
+        }
+    }
+
+    match decode_with_rodio(path) {
+        Ok(c) => Ok(c),
+        Err(rodio_err) => {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ogg") || e.eq_ignore_ascii_case("opus"))
+            {
+                let res = std::panic::catch_unwind(|| decode_ogg_opus(path));
+                match res {
+                    Ok(Ok(c)) => Ok(c),
+                    Ok(Err(op_err)) => Err(format!("rodio: {rodio_err} | opus: {op_err}")),
+                    Err(_) => Err(format!("rodio: {rodio_err} | opus: decoder panic")),
+                }
+            } else {
+                Err(rodio_err)
+            }
+        }
     }
 }
 

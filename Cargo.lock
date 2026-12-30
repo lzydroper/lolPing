@@ -3392,8 +3392,11 @@ dependencies = [
 name = "lolping-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "proptest",
  "serde",
+ "tempfile",
  "toml 0.8.23",
 ]
 

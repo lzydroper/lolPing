@@ -17,6 +17,20 @@ pub enum UiThemeMode {
     Dark,
 }
 
+/// Number of supported clean custom emote entrance/idle effects (`v0..v5`, matching `main` commit `36f8830`).
+pub const EMOTE_FX_COUNT: u8 = 6;
+
+pub fn emote_fx_name_zh(fx: u8) -> &'static str {
+    match fx {
+        1 => "旋转入场",
+        2 => "弹跳落地",
+        3 => "闪光聚焦",
+        4 => "钟摆摇曳",
+        5 => "心跳脉动",
+        _ => "默认弹出",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomSprayItem {
     pub id: String,
@@ -24,6 +38,9 @@ pub struct CustomSprayItem {
     pub file_path: String,
     #[serde(default)]
     pub sound: Option<String>,
+    /// Signature entrance/idle effect for custom emotes (`0..=5`; `None` or out-of-range plays `0`).
+    #[serde(default)]
+    pub fx: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +150,23 @@ impl AppConfig {
         self.emote_size_px = self.emote_size_px.clamp(80.0, 300.0);
         self.volume = self.volume.clamp(0.0, 1.0);
         self.spray = self.spray.normalized();
+        for item in self
+            .custom_pings
+            .iter_mut()
+            .chain(self.custom_sprays.iter_mut())
+            .chain(self.custom_emotes.iter_mut())
+        {
+            if let Some(fx) = item.fx
+                && (fx == 0 || fx >= EMOTE_FX_COUNT)
+            {
+                item.fx = None;
+            }
+            if let Some(snd) = &item.sound
+                && snd.trim().is_empty()
+            {
+                item.sound = None;
+            }
+        }
         if self.wheels.is_empty() || WheelCatalog::new(self.wheels.clone()).validate().is_err() {
             self.wheels = default_wheels();
         }
@@ -140,6 +174,20 @@ impl AppConfig {
             self.bindings = default_bindings();
         }
         self
+    }
+
+    /// Parses and validates a TOML configuration strictly (used for user-triggered config imports).
+    /// Rejects syntax errors, empty wheel lists, or invalid wheel DAGs (cycles / missing targets).
+    pub fn parse_strict_toml(text: &str) -> Result<Self, String> {
+        let parsed: Self =
+            toml::from_str(text).map_err(|e| format!("TOML 配置格式错误: {e}"))?;
+        if parsed.wheels.is_empty() {
+            return Err("配置无效：至少需要一个轮盘".into());
+        }
+        if let Err(errs) = WheelCatalog::new(parsed.wheels.clone()).validate() {
+            return Err(format!("轮盘配置校验失败（存在循环或缺失子轮盘）: {errs:?}"));
+        }
+        Ok(parsed.normalized())
     }
 
     pub fn catalog(&self) -> WheelCatalog {

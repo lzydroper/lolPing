@@ -14,3 +14,9 @@ gpui-component = { opt-level = 3 }
 gpui-kit = { opt-level = 3 }
 opus-decoder = { opt-level = 3, overflow-checks = false }
 image = { opt-level = 3 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
