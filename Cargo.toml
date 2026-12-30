@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/win-hook",
+    "crates/audio",
+    "crates/app",
+]
+
+[profile.dev.package]
+gpui-base = { opt-level = 3 }
+gpui-fast = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }

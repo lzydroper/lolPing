@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+.DS_Store
+.agents/
+tools/extract-assets/.cache/
+tools/extract-assets/__pycache__/
