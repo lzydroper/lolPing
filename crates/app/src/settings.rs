@@ -14,7 +14,7 @@ use lolping_core::binding::{
     detect_conflicts, format_trigger, Binding, BindingTarget, CancelPolicy, KeyChord,
     ModifierSpec, MouseButton, TriggerMode,
 };
-use lolping_core::catalog::{ALL_EMOTES, ALL_PINGS, BUILTIN_SPRAYS};
+use lolping_core::catalog::{ALL_EMOTES, ALL_PINGS, BUILTIN_SPRAYS, SPRAY_SOUND, TICK_SOUND};
 use lolping_core::config::{AppConfig, CustomSprayItem, UiThemeMode};
 use lolping_core::wheel::{
     SlotAction, SubWheelOpenMode, WheelCommand, WheelDef, WheelId, WheelSlot,
@@ -139,63 +139,85 @@ impl MacPalette {
     }
 }
 
+/// Concise Apple macOS System Settings–style sidebar tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
-    General,
-    Bindings,
+    Shortcuts,
     Wheels,
-    Sprays,
-    Exceptions,
+    Effects,
+    Sound,
+    General,
 }
 
 impl SettingsTab {
-    fn all() -> &'static [Self] {
-        &[
-            Self::General,
-            Self::Bindings,
-            Self::Wheels,
-            Self::Sprays,
-            Self::Exceptions,
-        ]
+    fn core_tabs() -> &'static [Self] {
+        &[Self::Shortcuts, Self::Wheels, Self::Effects, Self::Sound]
+    }
+
+    fn system_tabs() -> &'static [Self] {
+        &[Self::General]
     }
 
     fn title(self) -> &'static str {
         match self {
-            Self::General => "通用与音频",
-            Self::Bindings => "快捷键与触发",
-            Self::Wheels => "轮盘与二级菜单",
-            Self::Sprays => "喷漆设置",
-            Self::Exceptions => "例外应用",
+            Self::Shortcuts => "快捷键",
+            Self::Wheels => "轮盘",
+            Self::Effects => "效果",
+            Self::Sound => "声音",
+            Self::General => "通用",
         }
     }
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "外观主题、全局开关、信号尺寸与音频池参数",
-            Self::Bindings => "点击按键框实时录制任意键鼠组合，支持区分左右修饰键",
-            Self::Wheels => "左侧点选轮盘扇区或中心，右侧总览资产池一键替换并试播",
-            Self::Sprays => "VALORANT 风格桌面残留喷漆队列、气溶胶雾效配色与尺寸",
-            Self::Exceptions => "前台运行指定应用时自动完全退让，不拦截任何操作",
+            Self::Shortcuts => "全局呼出方式与触发手感",
+            Self::Wheels => "尺寸、槽位与二级嵌套菜单",
+            Self::Effects => "信号、喷漆与表情的屏幕表现",
+            Self::Sound => "音量与反馈提示音",
+            Self::General => "自动退让、启动与诊断",
         }
     }
 
     fn icon_name(self) -> IconName {
         match self {
-            Self::General => IconName::Settings,
-            Self::Bindings => IconName::Settings2,
+            Self::Shortcuts => IconName::Settings2,
             Self::Wheels => IconName::ChartPie,
-            Self::Sprays => IconName::Palette,
-            Self::Exceptions => IconName::Ban,
+            Self::Effects => IconName::Palette,
+            Self::Sound => IconName::Bell,
+            Self::General => IconName::Settings,
         }
     }
 
     fn badge_color(self) -> Rgba {
         match self {
-            Self::General => rgb(0x8E8E93),
-            Self::Bindings => rgb(0x007AFF),
-            Self::Wheels => rgb(0xAF52DE),
-            Self::Sprays => rgb(0xFF4655),
-            Self::Exceptions => rgb(0xFF3B30),
+            Self::Shortcuts => rgb(0x007AFF), // Apple Blue
+            Self::Wheels => rgb(0xAF52DE),    // Apple Purple
+            Self::Effects => rgb(0xFF4655),   // VALORANT Crimson / Coral
+            Self::Sound => rgb(0xFF2D55),     // Apple macOS Sound Pink
+            Self::General => rgb(0x8E8E93),   // Apple macOS General Gray
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectsFilter {
+    All,
+    Pings,
+    Sprays,
+    Emotes,
+}
+
+impl EffectsFilter {
+    fn all() -> &'static [Self] {
+        &[Self::All, Self::Pings, Self::Sprays, Self::Emotes]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Pings => "信号",
+            Self::Sprays => "喷漆",
+            Self::Emotes => "表情",
         }
     }
 }
@@ -249,17 +271,15 @@ enum BindingDropdown {
 pub struct SettingsView {
     pub shared: Arc<Mutex<AppState>>,
     active_tab: SettingsTab,
+    effects_filter: EffectsFilter,
     selected_wheel_idx: usize,
     wheel_selection: WheelSelection,
     pool_category: PoolCategory,
     wheel_preview_gfx: WheelGfxCache,
     running_apps: Vec<String>,
     synced_theme: Option<UiThemeMode>,
-    /// Index of binding currently listening for real-time OS key/mouse capture.
     recording_binding_idx: Option<usize>,
-    /// Whether live capture distinguishes Left vs Right modifiers (LWin/RWin, LAlt/RAlt...).
     distinguish_sides: bool,
-    /// Open inline direct picker panel for a binding's mode or target.
     open_dropdown: Option<BindingDropdown>,
 }
 
@@ -267,7 +287,8 @@ impl SettingsView {
     pub fn new(shared: Arc<Mutex<AppState>>) -> Self {
         Self {
             shared,
-            active_tab: SettingsTab::General,
+            active_tab: SettingsTab::Shortcuts,
+            effects_filter: EffectsFilter::All,
             selected_wheel_idx: 0,
             wheel_selection: WheelSelection::Slot(0),
             pool_category: PoolCategory::Pings,
@@ -462,8 +483,6 @@ impl SettingsView {
             .child(title)
     }
 
-    /// Overflow-safe macOS settings row: left text column flex-shrinks cleanly (`flex_1().min_w_0()`),
-    /// while right-side controls never get pushed off the card edge.
     fn mac_row(
         &self,
         title: impl Into<SharedString>,
@@ -664,6 +683,32 @@ impl SettingsView {
             )
     }
 
+    fn telemetry_pill(
+        &self,
+        label: &'static str,
+        value: String,
+        p: MacPalette,
+    ) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(p.tile_bg)
+            .border_1()
+            .border_color(p.card_border)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().text_xs().text_color(p.text_secondary).child(label))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(value),
+            )
+    }
+
     fn set_theme_mode(&mut self, mode: UiThemeMode, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(mut g) = self.shared.lock() {
             g.config.theme_mode = mode;
@@ -678,6 +723,60 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn render_nav_item(&self, tab: SettingsTab, cx: &mut Context<Self>, p: MacPalette) -> impl IntoElement {
+        let active = tab == self.active_tab;
+        div()
+            .id(SharedString::from(format!("nav-{:?}", tab)))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .bg(if active { p.accent } else { rgba(0x00000000) })
+            .hover(move |s| s.bg(if active { p.accent } else { p.nav_hover }))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.stop_recording();
+                this.open_dropdown = None;
+                this.active_tab = tab;
+                if tab == SettingsTab::General {
+                    this.running_apps = list_running_apps();
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(6.0))
+                    .bg(if active {
+                        rgba(0xFFFFFF30)
+                    } else {
+                        tab.badge_color()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(tab.icon_name())
+                            .size(px(14.0))
+                            .text_color(rgb(0xFFFFFF)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active { rgb(0xFFFFFF) } else { p.text_primary })
+                    .child(tab.title()),
+            )
+    }
+
     fn render_sidebar(
         &self,
         cx: &mut Context<Self>,
@@ -689,61 +788,14 @@ impl SettingsView {
     ) -> impl IntoElement {
         let logo_path = resolve_ping_texture(assets_dir, "generic_ping");
 
-        let mut nav_col = div().flex().flex_col().gap(px(3.0));
-        for &tab in SettingsTab::all() {
-            let active = tab == self.active_tab;
-            nav_col = nav_col.child(
-                div()
-                    .id(SharedString::from(format!("nav-{:?}", tab)))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .bg(if active { p.accent } else { rgba(0x00000000) })
-                    .hover(move |s| s.bg(if active { p.accent } else { p.nav_hover }))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.stop_recording();
-                        this.open_dropdown = None;
-                        this.active_tab = tab;
-                        if tab == SettingsTab::Exceptions {
-                            this.running_apps = list_running_apps();
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(6.0))
-                            .bg(if active {
-                                rgba(0xFFFFFF30)
-                            } else {
-                                tab.badge_color()
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(tab.icon_name())
-                                    .size(px(14.0))
-                                    .text_color(rgb(0xFFFFFF)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active { rgb(0xFFFFFF) } else { p.text_primary })
-                            .child(tab.title()),
-                    ),
-            );
+        let mut core_nav = div().flex().flex_col().gap(px(3.0));
+        for &tab in SettingsTab::core_tabs() {
+            core_nav = core_nav.child(self.render_nav_item(tab, cx, p));
+        }
+
+        let mut sys_nav = div().flex().flex_col().gap(px(3.0));
+        for &tab in SettingsTab::system_tabs() {
+            sys_nav = sys_nav.child(self.render_nav_item(tab, cx, p));
         }
 
         let theme_seg = div()
@@ -818,7 +870,7 @@ impl SettingsView {
             );
 
         div()
-            .w(px(220.0))
+            .w(px(212.0))
             .flex_shrink_0()
             .h_full()
             .bg(p.sidebar_bg)
@@ -833,14 +885,36 @@ impl SettingsView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(16.0))
+                    .gap(px(14.0))
                     .child(
+                        // App identity + 1-click quick pause/resume pill
                         div()
+                            .id("sb-quick-toggle")
                             .px(px(8.0))
                             .py(px(6.0))
+                            .rounded(px(9.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.nav_hover))
                             .flex()
                             .items_center()
                             .gap(px(10.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    g.enabled = !g.enabled;
+                                    g.apply_config_change();
+                                    let en = g.enabled;
+                                    g.push_toast(
+                                        if en { "lolPing 已启用" } else { "lolPing 已暂停" },
+                                        if en {
+                                            "全局信号与喷漆轮盘已恢复"
+                                        } else {
+                                            "所有热键与手势已暂时退让"
+                                        },
+                                        if en { 0x34C759 } else { 0xFF9500 },
+                                    );
+                                }
+                                cx.notify();
+                            }))
                             .child(
                                 img(logo_path)
                                     .w(px(30.0))
@@ -880,15 +954,20 @@ impl SettingsView {
                                                     .text_xs()
                                                     .text_color(p.text_secondary)
                                                     .child(if enabled {
-                                                        "全局穿透运行中"
+                                                        "运行中 · 点此暂停"
                                                     } else {
-                                                        "已暂停"
+                                                        "已暂停 · 点此启用"
                                                     }),
                                             ),
                                     ),
                             ),
                     )
-                    .child(nav_col),
+                    .child(core_nav)
+                    .child(
+                        // Classic macOS sidebar group divider
+                        div().px(px(6.0)).py(px(2.0)).child(self.mac_divider(p)),
+                    )
+                    .child(sys_nav),
             )
             .child(
                 div()
@@ -924,464 +1003,16 @@ impl SettingsView {
             )
     }
 
-    fn render_general(
+    // ==================== TAB 1: 快捷键 ====================
+    fn render_shortcuts(
         &self,
         cx: &mut Context<Self>,
         st: &AppState,
         p: MacPalette,
     ) -> impl IntoElement {
         let enabled = st.enabled;
-        let pause_fs = st.config.pause_in_fullscreen;
-        let colorblind = st.config.colorblind_pings;
-        let keep_last = st.config.keep_last_ping;
-        let launch_startup = is_launch_at_startup_enabled();
-        let show_labels = st.config.show_wheel_labels;
-        let theme_mode = st.config.theme_mode;
-        let tick_sound = st.config.tick_sound;
-        let muted = st.config.muted;
-        let vol_pct = (st.config.volume * 100.0).round() as i32;
-        let ping_sz = st.config.ping_size_px.round() as i32;
-        let ping_dur = st.config.ping_duration_s;
         let drag_px = st.config.drag_threshold_px;
-        let stats = st.hook_stats.clone();
-        let cfg_path = st.config_path.display().to_string();
-        let last_event = st.last_event.clone();
         let notice = st.config_notice.clone();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .when_some(notice, |el, msg| {
-                el.child(
-                    div()
-                        .rounded(px(10.0))
-                        .bg(p.warn_bg)
-                        .border_1()
-                        .border_color(p.warn_border)
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.warn_text)
-                        .child(msg),
-                )
-            })
-            .child(self.mac_section_title("核心开关", p))
-            .child(
-                self.mac_card(p)
-                    .child(
-                        self.mac_row(
-                            "启用全局桌面信号轮盘",
-                            Some("默认 Alt + 左键拖拽呼出主轮盘，Win + 右键拖拽呼出瓦罗兰特喷漆轮盘"),
-                            p,
-                        )
-                        .child(
-                            Switch::new("sw-enabled")
-                                .checked(enabled)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.enabled = *checked;
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row(
-                            "独占全屏游戏自动退让",
-                            Some("检测到 D3D 独占全屏游戏时自动暂停；普通最大化窗口不受影响"),
-                            p,
-                        )
-                        .child(
-                            Switch::new("sw-fs")
-                                .checked(pause_fs)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.pause_in_fullscreen = *checked;
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row(
-                            "开机自动启动（静默驻留托盘）",
-                            Some("登录 Windows 后自动在系统托盘后台启动，不弹出设置窗口；关闭窗口默认缩进托盘"),
-                            p,
-                        )
-                        .child(
-                            Switch::new("sw-startup")
-                                .checked(launch_startup)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        match set_launch_at_startup(*checked) {
-                                            Ok(()) => {
-                                                g.config.launch_at_startup = *checked;
-                                                g.apply_config_change();
-                                            }
-                                            Err(err) => {
-                                                g.config_notice = Some(err);
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            )
-            .child(self.mac_section_title("外观与轮盘风格", p))
-            .child(
-                self.mac_card(p)
-                    .child(
-                        self.mac_row("设置界面外观", Some("支持苹果浅色 / 深色模式即时切换"), p)
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .p(px(3.0))
-                                    .rounded(px(8.0))
-                                    .bg(p.seg_track)
-                                    .flex()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .id("gen-theme-light")
-                                            .px(px(12.0))
-                                            .py(px(4.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(if theme_mode == UiThemeMode::Light {
-                                                p.seg_active
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_primary)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.set_theme_mode(UiThemeMode::Light, window, cx);
-                                            }))
-                                            .child("浅色"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("gen-theme-dark")
-                                            .px(px(12.0))
-                                            .py(px(4.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(if theme_mode == UiThemeMode::Dark {
-                                                p.seg_active
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_primary)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.set_theme_mode(UiThemeMode::Dark, window, cx);
-                                            }))
-                                            .child("深色"),
-                                    ),
-                            ),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row(
-                            "轮盘扇区显示文字标签",
-                            Some("默认关闭，保留清爽全彩大图标（悬停项名称显示在中心圆盘）"),
-                            p,
-                        )
-                        .child(
-                            Switch::new("sw-wheel-labels")
-                                .checked(show_labels)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.show_wheel_labels = *checked;
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row(
-                            "色盲模式信号贴图",
-                            Some("切换为英雄联盟色盲高对比贴图与光环配色"),
-                            p,
-                        )
-                        .child(
-                            Switch::new("sw-cb")
-                                .checked(colorblind)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.colorblind_pings = *checked;
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            )
-            .child(self.mac_section_title("音频与信号动效", p))
-            .child(
-                self.mac_card(p)
-                    .child(
-                        self.mac_row("主音量", Some("信号、切槽与喷罐原声共享音量"), p)
-                            .child(self.mac_meter_stepper(
-                                "vol-down",
-                                "vol-up",
-                                format!("{vol_pct}%"),
-                                vol_pct as f32 / 100.0,
-                                p,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.volume = (g.config.volume - 0.1).clamp(0.0, 1.0);
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                }),
-                                cx.listener(|this, _, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.volume = (g.config.volume + 0.1).clamp(0.0, 1.0);
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row("全部静音", Some("关闭所有提示音（保留视觉特效）"), p)
-                            .child(Switch::new("sw-mute").checked(muted).on_click(cx.listener(
-                                |this, checked: &bool, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.muted = *checked;
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                },
-                            ))),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row("切槽滴答音效", Some("在轮盘扇区之间滑动时播放 button.wav"), p)
-                            .child(
-                                Switch::new("sw-tick")
-                                    .checked(tick_sound)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        if let Ok(mut g) = this.shared.lock() {
-                                            g.config.tick_sound = *checked;
-                                            g.apply_config_change();
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row("信号图标尺寸", Some("释放后桌面信号贴图与冲击波半径"), p)
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(self.mac_meter_stepper(
-                                        "psz-down",
-                                        "psz-up",
-                                        format!("{ping_sz} px"),
-                                        (ping_sz as f32 - 60.0) / 160.0,
-                                        p,
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Ok(mut g) = this.shared.lock() {
-                                                g.config.ping_size_px =
-                                                    (g.config.ping_size_px - 10.0)
-                                                        .clamp(60.0, 220.0);
-                                                g.apply_config_change();
-                                            }
-                                            cx.notify();
-                                        }),
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Ok(mut g) = this.shared.lock() {
-                                                g.config.ping_size_px =
-                                                    (g.config.ping_size_px + 10.0)
-                                                        .clamp(60.0, 220.0);
-                                                g.apply_config_change();
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(self.mac_btn("psz-preview", "试发", p).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Ok(mut g) = this.shared.lock() {
-                                                g.spawn_preview_ping("missing");
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row("信号停留时长", Some("单个信号的弹跳与淡出时间"), p)
-                            .child(self.mac_meter_stepper(
-                                "pdur-down",
-                                "pdur-up",
-                                format!("{ping_dur:.1} s"),
-                                (ping_dur - 1.0) / 7.0,
-                                p,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.ping_duration_s =
-                                            (g.config.ping_duration_s - 0.4).clamp(1.0, 8.0);
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                }),
-                                cx.listener(|this, _, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.ping_duration_s =
-                                            (g.config.ping_duration_s + 0.4).clamp(1.0, 8.0);
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row(
-                            "保留最后一个信号",
-                            Some("最新打出的信号不会自动消失，一直钉在屏幕上直到下一次打信号或暂停"),
-                            p,
-                        )
-                        .child(
-                            Switch::new("sw-keep-last")
-                                .checked(keep_last)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.keep_last_ping = *checked;
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        self.mac_row("拖拽判定阈值", Some("移动超过该像素才展开轮盘"), p)
-                            .child(self.mac_meter_stepper(
-                                "drag-down",
-                                "drag-up",
-                                format!("{drag_px} px"),
-                                (drag_px as f32 - 2.0) / 46.0,
-                                p,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.drag_threshold_px =
-                                            (g.config.drag_threshold_px - 2).clamp(2, 48);
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                }),
-                                cx.listener(|this, _, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        g.config.drag_threshold_px =
-                                            (g.config.drag_threshold_px + 2).clamp(2, 48);
-                                        g.apply_config_change();
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
-            .child(self.mac_section_title("运行遥测与配置", p))
-            .child(
-                self.mac_card(p)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(10.0))
-                            .child(self.telemetry_pill(
-                                "Hook 均值",
-                                format!("{:.1} µs", stats.avg_us),
-                                p,
-                            ))
-                            .child(self.telemetry_pill(
-                                "P99 延迟",
-                                format!("{:.1} µs", stats.p99_us),
-                                p,
-                            ))
-                            .child(self.telemetry_pill(
-                                "已加载音效",
-                                format!(
-                                    "{} 条（上限 {} 并发）",
-                                    st.sound_bank.loaded_count(),
-                                    MAX_CONCURRENT_VOICES
-                                ),
-                                p,
-                            ))
-                            .child(self.telemetry_pill(
-                                "采样次数",
-                                format!("{}", stats.samples),
-                                p,
-                            )),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(format!("最近事件：{last_event}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(format!("配置文件：{cfg_path}")),
-                    ),
-            )
-    }
-
-    fn telemetry_pill(
-        &self,
-        label: &'static str,
-        value: String,
-        p: MacPalette,
-    ) -> impl IntoElement {
-        div()
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(8.0))
-            .bg(p.tile_bg)
-            .border_1()
-            .border_color(p.card_border)
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(div().text_xs().text_color(p.text_secondary).child(label))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child(value),
-            )
-    }
-
-    fn render_bindings(
-        &self,
-        cx: &mut Context<Self>,
-        st: &AppState,
-        p: MacPalette,
-    ) -> impl IntoElement {
         let bindings = st.config.bindings.clone();
         let conflicts = detect_conflicts(&bindings);
         let wheels_meta: Vec<(WheelId, String)> = st
@@ -1390,6 +1021,33 @@ impl SettingsView {
             .iter()
             .map(|w| (w.id.clone(), w.name.clone()))
             .collect();
+
+        // Compact active shortcut summary chips inside the hero status card
+        let mut quick_chips = div().flex().flex_wrap().gap(px(6.0));
+        for b in bindings.iter().filter(|b| b.enabled).take(4) {
+            let trig = format_trigger(&b.trigger);
+            let tgt = format_binding_target_short(&b.target, &wheels_meta);
+            quick_chips = quick_chips.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(p.tile_bg)
+                    .border_1()
+                    .border_color(p.card_border)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(trig),
+                    )
+                    .child(div().text_xs().text_color(p.text_secondary).child(tgt)),
+            );
+        }
 
         let mut list = div().flex().flex_col().gap(px(10.0));
         for (idx, b) in bindings.iter().enumerate() {
@@ -1405,7 +1063,6 @@ impl SettingsView {
             );
             let has_click_action = b.click_action.is_some();
 
-            // Clickable Live Recorder keycap button
             let keycap_box = div()
                 .id(SharedString::from(format!("b-rec-{idx}")))
                 .px(px(12.0))
@@ -1476,28 +1133,22 @@ impl SettingsView {
                             ),
                     )
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                Switch::new(SharedString::from(format!("b-en-{idx}")))
-                                    .checked(b.enabled)
-                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                        if let Ok(mut g) = this.shared.lock() {
-                                            if let Some(item) = g.config.bindings.get_mut(idx) {
-                                                item.enabled = *checked;
-                                                g.apply_config_change();
-                                            }
+                        div().flex_shrink_0().child(
+                            Switch::new(SharedString::from(format!("b-en-{idx}")))
+                                .checked(b.enabled)
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        if let Some(item) = g.config.bindings.get_mut(idx) {
+                                            item.enabled = *checked;
+                                            g.apply_config_change();
                                         }
-                                        cx.notify();
-                                    })),
-                            ),
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             );
 
-            // Second compact control strip: Direct pickers (NOT cycling!) + Click-passthrough toggle + Delete
             card = card.child(self.mac_divider(p)).child(
                 div()
                     .w_full()
@@ -1607,7 +1258,6 @@ impl SettingsView {
                     ),
             );
 
-            // Expanded Direct Mode Picker (1-click choose any of the 6 modes!)
             if mode_open {
                 let modes: &[(&'static str, TriggerMode)] = &[
                     (
@@ -1697,7 +1347,6 @@ impl SettingsView {
                 card = card.child(grid);
             }
 
-            // Expanded Direct Target Picker (1-click choose any wheel or system action!)
             if target_open {
                 let mut opts: Vec<(String, BindingTarget)> = wheels_meta
                     .iter()
@@ -1761,6 +1410,45 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .when_some(notice, |el, msg| {
+                el.child(
+                    div()
+                        .rounded(px(10.0))
+                        .bg(p.warn_bg)
+                        .border_1()
+                        .border_color(p.warn_border)
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.warn_text)
+                        .child(msg),
+                )
+            })
+            .child(self.mac_section_title("状态", p))
+            .child(
+                self.mac_card(p)
+                    .child(
+                        self.mac_row(
+                            "启用全局桌面轮盘",
+                            Some("关闭后所有热键与手势完全透传；也可点击左上角状态栏随时切换"),
+                            p,
+                        )
+                        .child(
+                            Switch::new("sw-enabled")
+                                .checked(enabled)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.enabled = *checked;
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(quick_chips),
+            )
             .child(
                 div()
                     .w_full()
@@ -1769,26 +1457,22 @@ impl SettingsView {
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
+                    .child(self.mac_section_title("绑定", p))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(10.0))
                             .child(
                                 Switch::new("b-distinguish-sides")
                                     .checked(self.distinguish_sides)
-                                    .label("录制时区分左右修饰键（LWin / RWin / LAlt / RAlt）")
+                                    .label("区分左右修饰键")
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                         this.distinguish_sides = *checked;
                                         cx.notify();
                                     })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .gap(px(8.0))
+                            )
                             .child(
                                 self.mac_primary_btn("b-add", "+ 新增绑定", p).on_click(
                                     cx.listener(|this, _, _, cx| {
@@ -1863,12 +1547,38 @@ impl SettingsView {
                 )
             })
             .child(list)
+            .child(self.mac_section_title("手感", p))
+            .child(
+                self.mac_card(p).child(
+                    self.mac_row("拖拽判定阈值", Some("移动超过该像素才展开轮盘，短按自动回放或触发中心动作"), p)
+                        .child(self.mac_meter_stepper(
+                            "drag-down",
+                            "drag-up",
+                            format!("{drag_px} px"),
+                            (drag_px as f32 - 2.0) / 46.0,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    g.config.drag_threshold_px =
+                                        (g.config.drag_threshold_px - 2).clamp(2, 48);
+                                    g.apply_config_change();
+                                }
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    g.config.drag_threshold_px =
+                                        (g.config.drag_threshold_px + 2).clamp(2, 48);
+                                    g.apply_config_change();
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                ),
+            )
     }
 
-    /// Authentic 2-Pane Visual Wheel Editor (inspired by original `WheelEditor.tsx`):
-    /// - Left: Interactive clickable wheel preview with real sector icons & clickable center hub
-    /// - Right: Categorized Asset Pool overview (Pings / VALORANT Sprays / Emotes / SubWheels / Commands / Empty)
-    ///   Click any pool item to assign immediately to the selected slot + preview live!
+    // ==================== TAB 2: 轮盘 ====================
     fn render_wheels(
         &mut self,
         cx: &mut Context<Self>,
@@ -1880,10 +1590,10 @@ impl SettingsView {
             .selected_wheel_idx
             .min(wheels.len().saturating_sub(1));
         let colorblind = st.config.colorblind_pings;
+        let show_labels = st.config.show_wheel_labels;
         let assets_dir = st.assets_dir.clone();
         let custom_sprays = st.config.custom_sprays.clone();
 
-        // Top wheel selector tabs + actions
         let mut wheel_bar = div()
             .w_full()
             .flex()
@@ -1982,7 +1692,7 @@ impl SettingsView {
             );
         if wheels.len() > 1 {
             right_actions = right_actions.child(
-                self.mac_danger_btn("w-del-cur", "删除轮盘", p)
+                self.mac_danger_btn("w-del-cur", "删除", p)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Ok(mut g) = this.shared.lock() {
                             if g.config.wheels.len() > 1 && cur_idx < g.config.wheels.len() {
@@ -2013,103 +1723,128 @@ impl SettingsView {
         };
         let sz_px = w.size_px.round() as i32;
 
-        // Compact geometry controls strip (Wheel Size + Slot Count)
-        let geom_card = self.mac_card(p).child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_secondary)
-                                .child("轮盘直径"),
-                        )
-                        .child(self.mac_meter_stepper(
-                            "wsz-down",
-                            "wsz-up",
-                            format!("{sz_px} px"),
-                            (sz_px as f32 - 320.0) / 440.0,
+        // 外观 card (Diameter + Slot Count + Slice Labels switch)
+        root = root
+            .child(self.mac_section_title("外观", p))
+            .child(
+                self.mac_card(p)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_secondary)
+                                            .child("轮盘直径"),
+                                    )
+                                    .child(self.mac_meter_stepper(
+                                        "wsz-down",
+                                        "wsz-up",
+                                        format!("{sz_px} px"),
+                                        (sz_px as f32 - 320.0) / 440.0,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Ok(mut g) = this.shared.lock() {
+                                                if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                                    wh.size_px =
+                                                        (wh.size_px - 20.0).clamp(320.0, 760.0);
+                                                    g.apply_config_change();
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Ok(mut g) = this.shared.lock() {
+                                                if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                                    wh.size_px =
+                                                        (wh.size_px + 20.0).clamp(320.0, 760.0);
+                                                    g.apply_config_change();
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_secondary)
+                                            .child("槽位数量"),
+                                    )
+                                    .child(self.mac_meter_stepper(
+                                        "wcnt-down",
+                                        "wcnt-up",
+                                        format!("{n} 槽"),
+                                        (n as f32 - 4.0) / 8.0,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Ok(mut g) = this.shared.lock() {
+                                                if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                                    if wh.slots.len() > 4 {
+                                                        wh.slots.pop();
+                                                        g.apply_config_change();
+                                                    }
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Ok(mut g) = this.shared.lock() {
+                                                if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                                    if wh.slots.len() < 12 {
+                                                        wh.slots.push(WheelSlot {
+                                                            label: None,
+                                                            accent_color: None,
+                                                            action: SlotAction::Empty,
+                                                        });
+                                                        g.apply_config_change();
+                                                    }
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row(
+                            "扇区显示文字标签",
+                            Some("默认关闭，保留纯净全彩大图标（悬停项名称固定显示在中心圆盘）"),
                             p,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Ok(mut g) = this.shared.lock() {
-                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                        wh.size_px = (wh.size_px - 20.0).clamp(320.0, 760.0);
+                        )
+                        .child(
+                            Switch::new("sw-wheel-labels")
+                                .checked(show_labels)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.show_wheel_labels = *checked;
                                         g.apply_config_change();
                                     }
-                                }
-                                cx.notify();
-                            }),
-                            cx.listener(move |this, _, _, cx| {
-                                if let Ok(mut g) = this.shared.lock() {
-                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                        wh.size_px = (wh.size_px + 20.0).clamp(320.0, 760.0);
-                                        g.apply_config_change();
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_secondary)
-                                .child("槽位数量"),
-                        )
-                        .child(self.mac_meter_stepper(
-                            "wcnt-down",
-                            "wcnt-up",
-                            format!("{n} 槽"),
-                            (n as f32 - 4.0) / 8.0,
-                            p,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Ok(mut g) = this.shared.lock() {
-                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                        if wh.slots.len() > 4 {
-                                            wh.slots.pop();
-                                            g.apply_config_change();
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                            cx.listener(move |this, _, _, cx| {
-                                if let Ok(mut g) = this.shared.lock() {
-                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                        if wh.slots.len() < 12 {
-                                            wh.slots.push(WheelSlot {
-                                                label: None,
-                                                accent_color: None,
-                                                action: SlotAction::Empty,
-                                            });
-                                            g.apply_config_change();
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        )),
-                ),
-        );
-        root = root.child(geom_card);
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            );
 
-        // === LEFT PANE: Interactive Visual Wheel Diagram (290x290) ===
+        // === 布局 card: 2-Pane Interactive Visual Wheel Editor ===
         let editor_sz = 290.0f32;
         let half = editor_sz * 0.5;
         let inner_r = half * w.dead_zone_ratio.clamp(0.1, 0.7);
@@ -2177,18 +1912,12 @@ impl SettingsView {
                         .object_fit(ObjectFit::Contain),
                 );
             } else {
-                slot_btn = slot_btn.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(0xFFFFFF88))
-                        .child("空"),
-                );
+                slot_btn = slot_btn.child(div().text_xs().text_color(rgba(0xFFFFFF88)).child("空"));
             }
 
             wheel_canvas = wheel_canvas.child(slot_btn);
         }
 
-        // Clickable Center Hub for `center_action`
         let center_sel = sel == WheelSelection::Center;
         let center_icon = w
             .center_action
@@ -2246,7 +1975,7 @@ impl SettingsView {
                 let s = &w.slots[i];
                 let pos_name = slot_direction_name(i, n);
                 let act_name = slot_display_name(&s.action, s.label.as_deref());
-                format!("已选槽位：#{i_one} {pos_name} · {act_name}", i_one = i + 1)
+                format!("已选槽位：#{} {pos_name} · {act_name}", i + 1)
             }
             WheelSelection::Center => {
                 let act_name = w
@@ -2338,7 +2067,6 @@ impl SettingsView {
                     )),
             );
 
-        // === RIGHT PANE: Categorized Asset Pool Overview ===
         let mut cat_bar = div()
             .p(px(3.0))
             .rounded(px(8.0))
@@ -2620,7 +2348,7 @@ impl SettingsView {
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child("点击下方任意素材，立即替换左侧已选槽位并在桌面实时预览"),
+                    .child("点击任意素材即刻替换左侧已选槽位并在桌面预览"),
             )
             .child(
                 div()
@@ -2632,18 +2360,20 @@ impl SettingsView {
                     .child(tile_grid),
             );
 
-        root = root.child(
-            self.mac_card(p).child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_start()
-                    .gap(px(18.0))
-                    .child(left_pane)
-                    .child(div().w(px(1.0)).h(px(370.0)).bg(p.divider))
-                    .child(right_pane),
-            ),
-        );
+        root = root
+            .child(self.mac_section_title("布局", p))
+            .child(
+                self.mac_card(p).child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(18.0))
+                        .child(left_pane)
+                        .child(div().w(px(1.0)).h(px(370.0)).bg(p.divider))
+                        .child(right_pane),
+                ),
+            );
 
         root
     }
@@ -2744,21 +2474,68 @@ impl SettingsView {
         )
     }
 
-    /// Clean, overflow-free VALORANT Spray settings (redundant Spray Gallery removed!).
-    fn render_sprays(
+    // ==================== TAB 3: 效果 ====================
+    fn render_effects(
         &self,
         cx: &mut Context<Self>,
         st: &AppState,
         p: MacPalette,
     ) -> impl IntoElement {
+        let ping_sz = st.config.ping_size_px.round() as i32;
+        let ping_dur = st.config.ping_duration_s;
+        let keep_last = st.config.keep_last_ping;
+        let colorblind = st.config.colorblind_pings;
+        let emote_sz = st.config.emote_size_px.round() as i32;
+
         let sp = &st.config.spray;
         let max_sp = sp.max_sprays;
         let lifetime = sp.lifetime_secs;
-        let size_px = sp.size_px.round() as i32;
+        let sp_size_px = sp.size_px.round() as i32;
         let opacity_pct = (sp.opacity * 100.0).round() as i32;
-        let sound_on = sp.play_sound;
         let mist_color = sp.mist_color;
         let active_count = st.sprays.len();
+
+        // Top segmented filter: 全部 · 信号 · 喷漆 · 表情
+        let mut filter_seg = div()
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(p.seg_track)
+            .flex()
+            .gap(px(2.0));
+        for &f in EffectsFilter::all() {
+            let active = f == self.effects_filter;
+            filter_seg = filter_seg.child(
+                div()
+                    .id(SharedString::from(format!("fx-flt-{:?}", f)))
+                    .px(px(14.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(if active { p.seg_active } else { rgba(0x00000000) })
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(p.text_primary)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.effects_filter = f;
+                        cx.notify();
+                    }))
+                    .child(f.label()),
+            );
+        }
+
+        let show_pings = matches!(self.effects_filter, EffectsFilter::All | EffectsFilter::Pings);
+        let show_sprays = matches!(
+            self.effects_filter,
+            EffectsFilter::All | EffectsFilter::Sprays
+        );
+        let show_emotes = matches!(
+            self.effects_filter,
+            EffectsFilter::All | EffectsFilter::Emotes
+        );
 
         let lifetime_presets: &[(Option<f32>, &'static str)] = &[
             (None, "常驻"),
@@ -2801,7 +2578,6 @@ impl SettingsView {
             );
         }
 
-        // VALORANT aerosol mist burst color presets
         let mist_presets: &[(Option<u32>, &'static str, Option<u32>)] = &[
             (None, "自动", Some(0x17E5B4)),
             (Some(0xFF4655), "瓦红", Some(0xFF4655)),
@@ -2854,16 +2630,132 @@ impl SettingsView {
             mist_row = mist_row.child(chip);
         }
 
-        div()
+        let mut col = div()
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(self.mac_section_title("残留队列与清理", p))
-            .child(
+            .child(div().flex().child(filter_seg));
+
+        if show_pings {
+            col = col.child(self.mac_section_title("信号", p)).child(
+                self.mac_card(p)
+                    .child(
+                        self.mac_row("信号尺寸", Some("释放后桌面信号贴图与冲击波半径"), p)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(self.mac_meter_stepper(
+                                        "psz-down",
+                                        "psz-up",
+                                        format!("{ping_sz} px"),
+                                        (ping_sz as f32 - 60.0) / 160.0,
+                                        p,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Ok(mut g) = this.shared.lock() {
+                                                g.config.ping_size_px =
+                                                    (g.config.ping_size_px - 10.0)
+                                                        .clamp(60.0, 220.0);
+                                                g.apply_config_change();
+                                            }
+                                            cx.notify();
+                                        }),
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Ok(mut g) = this.shared.lock() {
+                                                g.config.ping_size_px =
+                                                    (g.config.ping_size_px + 10.0)
+                                                        .clamp(60.0, 220.0);
+                                                g.apply_config_change();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.mac_btn("psz-preview", "试发", p).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Ok(mut g) = this.shared.lock() {
+                                                g.spawn_preview_ping("missing");
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row("停留时长", Some("单个信号的弹跳与淡出时间"), p)
+                            .child(self.mac_meter_stepper(
+                                "pdur-down",
+                                "pdur-up",
+                                format!("{ping_dur:.1} s"),
+                                (ping_dur - 1.0) / 7.0,
+                                p,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.ping_duration_s =
+                                            (g.config.ping_duration_s - 0.4).clamp(1.0, 8.0);
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                }),
+                                cx.listener(|this, _, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.ping_duration_s =
+                                            (g.config.ping_duration_s + 0.4).clamp(1.0, 8.0);
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row(
+                            "保留最后一个信号",
+                            Some("最新信号一直钉在屏幕上，直到下一次打信号或暂停"),
+                            p,
+                        )
+                        .child(
+                            Switch::new("sw-keep-last")
+                                .checked(keep_last)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.keep_last_ping = *checked;
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row(
+                            "色盲模式贴图",
+                            Some("切换为英雄联盟色盲高对比贴图与光环配色"),
+                            p,
+                        )
+                        .child(
+                            Switch::new("sw-cb")
+                                .checked(colorblind)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.colorblind_pings = *checked;
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            );
+        }
+
+        if show_sprays {
+            col = col.child(self.mac_section_title("喷漆", p)).child(
                 self.mac_card(p)
                     .child(
                         self.mac_row(
-                            format!("同时残留上限（当前 {active_count} 张）"),
+                            format!("残留上限（当前 {active_count} 张）"),
                             Some("超出按 FIFO 自动淘汰最早一张；Alt + 中键单点擦除，Ctrl + Alt + Backspace 全清"),
                             p,
                         )
@@ -2900,8 +2792,12 @@ impl SettingsView {
                                     self.mac_danger_btn("sp-clear-all", "清空", p).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             if let Ok(mut g) = this.shared.lock() {
-                                                g.sprays.clear_all();
-                                                g.last_event = "已清空屏幕所有喷漆".into();
+                                                let n = g.sprays.clear_all().len();
+                                                g.push_toast(
+                                                    "已清空屏幕喷漆",
+                                                    format!("共移除 {n} 张残留喷漆"),
+                                                    0xFF4655,
+                                                );
                                             }
                                             cx.notify();
                                         }),
@@ -2913,18 +2809,15 @@ impl SettingsView {
                     .child(
                         self.mac_row("停留时间", Some("常驻桌面或定时淡出"), p)
                             .child(life_seg),
-                    ),
-            )
-            .child(self.mac_section_title("VALORANT 视觉与喷罐音效", p))
-            .child(
-                self.mac_card(p)
+                    )
+                    .child(self.mac_divider(p))
                     .child(
                         self.mac_row("喷漆尺寸", Some("控制喷漆贴图在屏幕上的直径"), p)
                             .child(self.mac_meter_stepper(
                                 "sp-sz-dec",
                                 "sp-sz-inc",
-                                format!("{size_px} px"),
-                                (size_px as f32 - 80.0) / 280.0,
+                                format!("{sp_size_px} px"),
+                                (sp_size_px as f32 - 80.0) / 280.0,
                                 p,
                                 cx.listener(|this, _, _, cx| {
                                     if let Ok(mut g) = this.shared.lock() {
@@ -2946,7 +2839,7 @@ impl SettingsView {
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row("喷漆不透明度", Some("调节贴图叠加透明度"), p)
+                        self.mac_row("不透明度", Some("调节贴图叠加透明度"), p)
                             .child(self.mac_meter_stepper(
                                 "sp-op-dec",
                                 "sp-op-inc",
@@ -2973,21 +2866,6 @@ impl SettingsView {
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row("喷罐加压音效", Some("喷涂时播放喷漆罐「呲——」气雾音效"), p)
-                            .child(
-                                Switch::new("sp-sound")
-                                    .checked(sound_on)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        if let Ok(mut g) = this.shared.lock() {
-                                            g.config.spray.play_sound = *checked;
-                                            g.apply_config_change();
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(
                         div()
                             .w_full()
                             .flex()
@@ -2999,8 +2877,11 @@ impl SettingsView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(12.0))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
@@ -3009,37 +2890,231 @@ impl SettingsView {
                                                     .text_sm()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(p.text_primary)
-                                                    .child("气溶胶喷雾爆散颜色"),
+                                                    .child("喷雾配色"),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(p.text_secondary)
-                                                    .child("落画瞬间的瓦罗兰特彩雾与颜料飞溅配色；前往「轮盘与二级菜单」可浏览并替换全部 16 款原版喷漆"),
+                                                    .child("落画瞬间的瓦罗兰特气溶胶爆散颜色；在「轮盘」页可挑选全部 16 款原版喷漆"),
                                             ),
                                     )
                                     .child(
-                                        self.mac_primary_btn("sp-test-mist", "试喷测试", p)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        self.mac_primary_btn("sp-test-mist", "试喷", p).on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 if let Ok(mut g) = this.shared.lock() {
-                                                    g.spawn_preview_spray("val_clutch");
+                                                    g.spawn_preview_spray("val_wingman_dance");
                                                 }
                                                 cx.notify();
-                                            })),
+                                            }),
+                                        ),
                                     ),
                             )
                             .child(mist_row),
                     ),
-            )
+            );
+        }
+
+        if show_emotes {
+            col = col.child(self.mac_section_title("表情", p)).child(
+                self.mac_card(p).child(
+                    self.mac_row("表情尺寸", Some("控制动态 WebP 表情在桌面播放的尺寸"), p)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(self.mac_meter_stepper(
+                                    "esz-down",
+                                    "esz-up",
+                                    format!("{emote_sz} px"),
+                                    (emote_sz as f32 - 80.0) / 220.0,
+                                    p,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Ok(mut g) = this.shared.lock() {
+                                            g.config.emote_size_px =
+                                                (g.config.emote_size_px - 15.0).clamp(80.0, 300.0);
+                                            g.apply_config_change();
+                                        }
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Ok(mut g) = this.shared.lock() {
+                                            g.config.emote_size_px =
+                                                (g.config.emote_size_px + 15.0).clamp(80.0, 300.0);
+                                            g.apply_config_change();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.mac_btn("esz-preview", "试播", p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Ok(mut g) = this.shared.lock() {
+                                            g.spawn_preview_action(&SlotAction::Emote {
+                                                emote_ref: "facepalm".into(),
+                                            });
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                ),
+            );
+        }
+
+        col
     }
 
-    fn render_exceptions(
+    // ==================== TAB 4: 声音 ====================
+    fn render_sound(
         &self,
         cx: &mut Context<Self>,
         st: &AppState,
         p: MacPalette,
     ) -> impl IntoElement {
+        let vol_pct = (st.config.volume * 100.0).round() as i32;
+        let muted = st.config.muted;
+        let tick_sound = st.config.tick_sound;
+        let spray_sound = st.config.spray.play_sound;
+        let total_clips = st.sound_bank.loaded_count();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(self.mac_section_title("音量", p))
+            .child(
+                self.mac_card(p)
+                    .child(
+                        self.mac_row("主音量", Some("所有信号、切槽、喷罐与表情原声共享此音量"), p)
+                            .child(self.mac_meter_stepper(
+                                "vol-down",
+                                "vol-up",
+                                format!("{vol_pct}%"),
+                                vol_pct as f32 / 100.0,
+                                p,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.volume = (g.config.volume - 0.1).clamp(0.0, 1.0);
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                }),
+                                cx.listener(|this, _, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.volume = (g.config.volume + 0.1).clamp(0.0, 1.0);
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row("全部静音", Some("关闭所有音频输出，仅保留视觉特效"), p)
+                            .child(Switch::new("sw-mute").checked(muted).on_click(cx.listener(
+                                |this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.muted = *checked;
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
+            )
+            .child(self.mac_section_title("提示音", p))
+            .child(
+                self.mac_card(p)
+                    .child(
+                        self.mac_row("轮盘切槽音", Some("在轮盘扇区之间滑动时播放原版滴答声"), p)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(self.mac_btn("snd-test-tick", "试听", p).on_click(
+                                        cx.listener(|this, _, _, _| {
+                                            if let Ok(g) = this.shared.lock() {
+                                                g.play_sound(&format!("sound:{TICK_SOUND}"), 0.7);
+                                            }
+                                        }),
+                                    ))
+                                    .child(
+                                        Switch::new("sw-tick")
+                                            .checked(tick_sound)
+                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                if let Ok(mut g) = this.shared.lock() {
+                                                    g.config.tick_sound = *checked;
+                                                    g.apply_config_change();
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row("喷罐加压音", Some("喷涂瓦罗兰特喷漆时播放气雾「呲——」音效"), p)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(self.mac_btn("snd-test-spray", "试听", p).on_click(
+                                        cx.listener(|this, _, _, _| {
+                                            if let Ok(g) = this.shared.lock() {
+                                                g.play_sound(&format!("sound:{SPRAY_SOUND}"), 0.85);
+                                            }
+                                        }),
+                                    ))
+                                    .child(
+                                        Switch::new("sp-sound")
+                                            .checked(spray_sound)
+                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                if let Ok(mut g) = this.shared.lock() {
+                                                    g.config.spray.play_sound = *checked;
+                                                    g.apply_config_change();
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(self.mac_section_title("音效库", p))
+            .child(
+                self.mac_card(p).child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .child(self.telemetry_pill("已预解码音效", format!("{total_clips} 条"), p))
+                        .child(self.telemetry_pill("并发上限", format!("{MAX_CONCURRENT_VOICES} 声道"), p))
+                        .child(self.telemetry_pill("解码引擎", "WAV + 纯 Rust Opus".into(), p)),
+                ),
+            )
+    }
+
+    // ==================== TAB 5: 通用 ====================
+    fn render_general(
+        &self,
+        cx: &mut Context<Self>,
+        st: &AppState,
+        p: MacPalette,
+    ) -> impl IntoElement {
+        let pause_fs = st.config.pause_in_fullscreen;
+        let launch_startup = is_launch_at_startup_enabled();
+        let theme_mode = st.config.theme_mode;
         let skipped = st.config.skip_apps.clone();
+        let stats = st.hook_stats.clone();
+        let cfg_path = st.config_path.clone();
+        let cfg_path_str = cfg_path.display().to_string();
+        let last_event = st.last_event.clone();
+
         let mut active_chips = div().flex().flex_wrap().gap(px(8.0));
         if skipped.is_empty() {
             active_chips = active_chips.child(
@@ -3084,15 +3159,17 @@ impl SettingsView {
                     .text_color(if already { rgb(0xFFFFFF) } else { p.btn_text })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Ok(mut g) = this.shared.lock() {
-                            if !g
+                            if let Some(pos) = g
                                 .config
                                 .skip_apps
                                 .iter()
-                                .any(|s| s.eq_ignore_ascii_case(&name))
+                                .position(|s| s.eq_ignore_ascii_case(&name))
                             {
+                                g.config.skip_apps.remove(pos);
+                            } else {
                                 g.config.skip_apps.push(name.clone());
-                                g.apply_config_change();
                             }
+                            g.apply_config_change();
                         }
                         cx.notify();
                     }))
@@ -3108,23 +3185,217 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(self.mac_section_title("已排除的应用（在前台时自动完全退让）", p))
-            .child(self.mac_card(p).child(active_chips))
+            .child(self.mac_section_title("退让", p))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(self.mac_section_title("当前运行中的应用（点击一键加入排除列表）", p))
-                    .child(self.mac_btn("ex-refresh", "刷新列表", p).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.running_apps = list_running_apps();
-                            cx.notify();
-                        },
-                    ))),
+                self.mac_card(p)
+                    .child(
+                        self.mac_row(
+                            "独占全屏游戏自动退让",
+                            Some("检测到 D3D 独占全屏游戏时自动暂停；普通最大化软件不受影响"),
+                            p,
+                        )
+                        .child(
+                            Switch::new("sw-fs")
+                                .checked(pause_fs)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.pause_in_fullscreen = *checked;
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child("例外应用（在前台时自动完全退让）"),
+                            )
+                            .child(active_chips),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_secondary)
+                                            .child("运行中的应用（点击切换加入 / 移出）"),
+                                    )
+                                    .child(self.mac_btn("ex-refresh", "刷新", p).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.running_apps = list_running_apps();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(running_chips),
+                    ),
             )
-            .child(self.mac_card(p).child(running_chips))
+            .child(self.mac_section_title("系统", p))
+            .child(
+                self.mac_card(p)
+                    .child(
+                        self.mac_row(
+                            "开机自动启动",
+                            Some("登录 Windows 后静默驻留托盘；关闭设置窗口默认缩进托盘"),
+                            p,
+                        )
+                        .child(
+                            Switch::new("sw-startup")
+                                .checked(launch_startup)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        match set_launch_at_startup(*checked) {
+                                            Ok(()) => {
+                                                g.config.launch_at_startup = *checked;
+                                                g.apply_config_change();
+                                            }
+                                            Err(err) => {
+                                                g.config_notice = Some(err);
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row("外观", Some("苹果浅色 / 深色模式即时切换"), p)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .p(px(3.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.seg_track)
+                                    .flex()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .id("gen-theme-light")
+                                            .px(px(12.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(if theme_mode == UiThemeMode::Light {
+                                                p.seg_active
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_theme_mode(UiThemeMode::Light, window, cx);
+                                            }))
+                                            .child("浅色"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("gen-theme-dark")
+                                            .px(px(12.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(if theme_mode == UiThemeMode::Dark {
+                                                p.seg_active
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_theme_mode(UiThemeMode::Dark, window, cx);
+                                            }))
+                                            .child("深色"),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(self.mac_section_title("诊断", p))
+            .child(
+                self.mac_card(p)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(10.0))
+                            .child(self.telemetry_pill(
+                                "Hook 均值",
+                                format!("{:.1} µs", stats.avg_us),
+                                p,
+                            ))
+                            .child(self.telemetry_pill(
+                                "P99 延迟",
+                                format!("{:.1} µs", stats.p99_us),
+                                p,
+                            ))
+                            .child(self.telemetry_pill(
+                                "采样次数",
+                                format!("{}", stats.samples),
+                                p,
+                            )),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child(format!("最近事件：{last_event}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child(format!("配置：{cfg_path_str}")),
+                                    ),
+                            )
+                            .child(self.mac_btn("gen-open-cfg", "打开目录", p).on_click(
+                                move |_, _, _| {
+                                    if let Some(dir) = cfg_path.parent() {
+                                        let _ = std::fs::create_dir_all(dir);
+                                        let _ = std::process::Command::new("explorer")
+                                            .arg(dir)
+                                            .spawn();
+                                    }
+                                },
+                            )),
+                    ),
+            )
     }
 }
 
@@ -3208,6 +3479,20 @@ fn format_binding_target(t: &BindingTarget, wheels: &[(WheelId, String)]) -> Str
     }
 }
 
+fn format_binding_target_short(t: &BindingTarget, wheels: &[(WheelId, String)]) -> String {
+    match t {
+        BindingTarget::OpenWheel { wheel_id } => wheels
+            .iter()
+            .find(|(id, _)| id == wheel_id)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| wheel_id.0.clone()),
+        BindingTarget::QuickAction { action } => slot_display_name(action, None),
+        BindingTarget::ToggleEnabled => "全局暂停".into(),
+        BindingTarget::ClearAllSprays => "清空喷漆".into(),
+        BindingTarget::EraseSprayAtCursor => "擦除喷漆".into(),
+    }
+}
+
 fn extract_chord(t: &TriggerMode) -> Option<KeyChord> {
     match t {
         TriggerMode::KeyDrag { chord, .. }
@@ -3252,28 +3537,27 @@ impl Render for SettingsView {
 
         let p = MacPalette::from_mode(theme_mode);
 
-        // Snapshot AppState before rendering Wheels (which mutably borrows `self.wheel_preview_gfx`)
         let content: gpui_kit::AnyElement = match self.active_tab {
-            SettingsTab::General => {
+            SettingsTab::Shortcuts => {
                 let guard = self.shared.lock().unwrap();
-                self.render_general(cx, &guard, p).into_any_element()
-            }
-            SettingsTab::Bindings => {
-                let guard = self.shared.lock().unwrap();
-                self.render_bindings(cx, &guard, p).into_any_element()
+                self.render_shortcuts(cx, &guard, p).into_any_element()
             }
             SettingsTab::Wheels => {
                 let snap = self.shared.clone();
                 let guard = snap.lock().unwrap();
                 self.render_wheels(cx, &guard, p).into_any_element()
             }
-            SettingsTab::Sprays => {
+            SettingsTab::Effects => {
                 let guard = self.shared.lock().unwrap();
-                self.render_sprays(cx, &guard, p).into_any_element()
+                self.render_effects(cx, &guard, p).into_any_element()
             }
-            SettingsTab::Exceptions => {
+            SettingsTab::Sound => {
                 let guard = self.shared.lock().unwrap();
-                self.render_exceptions(cx, &guard, p).into_any_element()
+                self.render_sound(cx, &guard, p).into_any_element()
+            }
+            SettingsTab::General => {
+                let guard = self.shared.lock().unwrap();
+                self.render_general(cx, &guard, p).into_any_element()
             }
         };
 
