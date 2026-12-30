@@ -1,6 +1,6 @@
 # lolPing Rust Rewrite — Architecture & Spike Spec (v1)
 
-**Branch:** `rust-rewrite` (orphan branch; original Electron implementation remains untouched on `main`)  
+**Branch:** `main` (Rust rewrite mainline; original Electron implementation is archived on `legacy-electron`)  
 **Target Platform:** Windows 11 x64  
 **Stack:** Rust + `gpui-kit` (`longbridge/gpui-kit` / `gpui`) + `windows` crate  
 
@@ -35,7 +35,7 @@
 
 ## 2. Archived Reference Files
 
-When cutting `rust-rewrite`, the following curated assets and references were retained on-branch:
+When cutting the Rust rewrite mainline, the following curated assets and references were retained on-branch:
 - `assets/` — Extracted textures (41), sounds (22), emotes (132), and UI art (26).
 - `build/icon.ico`, `build/icon.png` — Application icons.
 - `tools/extract-assets/` — Reproducible League asset extraction scripts.
@@ -45,7 +45,7 @@ When cutting `rust-rewrite`, the following curated assets and references were re
   - `docs/legacy/pings.ts` & `docs/legacy/emoteCatalog.ts` — Single source of truth for bundled asset IDs, filenames, sounds, and colorblind palettes.
   - `docs/legacy/decision.h` & `docs/legacy/hooks_win.cpp` — Original Win32 low-level hook & state machine edge cases.
 
-Full original source history remains accessible on branch `main`.
+Full original source history remains accessible on branch `legacy-electron`.
 
 ---
 

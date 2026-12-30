@@ -1,7 +1,7 @@
 # lolPing Rust Rewrite — 开发路线图与进度留档
 
 **仓库路径**：`E:\Code\Rust\lolping`  
-**开发分支**：`rust-rewrite`（`main` 分支完整保留原版 Electron 源码）  
+**主线分支**：`main`（原版 Electron 源码完整归档于 `legacy-electron` 分支）  
 **目标平台**：Windows 11 x64  
 **技术栈**：Rust (`1.101.0`) + `gpui-kit 1.2.0` (`gpui-fast` + `component` + `assets`) + `windows 0.62` + `rodio 0.23` + `opus-decoder 0.1` + `image 0.25`
 
