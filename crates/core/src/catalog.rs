@@ -307,6 +307,7 @@ pub fn emote_by_slug(slug: &str) -> Option<&'static EmoteDef> {
 }
 
 pub const SPRAY_SOUND: &str = "spray_hiss";
+pub const SPRAY_ERASE_SOUND: &str = "spray_erase";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinSprayDef {

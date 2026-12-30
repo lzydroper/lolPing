@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use lolping_audio::SoundBank;
 use lolping_core::catalog::{
-    builtin_spray_by_id, emote_by_slug, ping_by_id, FALLBACK_TEXTURE, SPRAY_SOUND, TICK_SOUND,
+    builtin_spray_by_id, emote_by_slug, ping_by_id, FALLBACK_TEXTURE, SPRAY_ERASE_SOUND,
+    SPRAY_SOUND, TICK_SOUND,
 };
 use lolping_core::config::{AppConfig, CustomSprayItem};
 use lolping_core::input_sm::{InputConfig, SmAction};
@@ -610,7 +611,9 @@ impl AppState {
                     self.sprays
                         .remove_topmost_at(disp.index, pt.0 as f32, pt.1 as f32)
                 {
-                    self.play_sound("sound:SRP_6", 0.7);
+                    if self.config.spray.play_sound {
+                        self.play_sound(&format!("sound:{SPRAY_ERASE_SOUND}"), 0.78);
+                    }
                     self.last_event = format!(
                         "精准擦除喷漆 #{removed_id}（剩余 {} 张）",
                         self.sprays.len()
@@ -621,8 +624,8 @@ impl AppState {
             }
             SmAction::ClearAllSprays => {
                 let n = self.sprays.clear_all().len();
-                if n > 0 {
-                    self.play_sound("sound:SRP_6", 0.8);
+                if n > 0 && self.config.spray.play_sound {
+                    self.play_sound(&format!("sound:{SPRAY_ERASE_SOUND}"), 0.90);
                 }
                 self.last_event = format!("一键清屏：清除 {n} 张喷漆");
                 self.push_toast(
@@ -807,8 +810,8 @@ impl AppState {
             SlotAction::Command { command } => match command {
                 WheelCommand::ClearAllSprays => {
                     let n = self.sprays.clear_all().len();
-                    if n > 0 {
-                        self.play_sound("sound:SRP_6", 0.8);
+                    if n > 0 && self.config.spray.play_sound {
+                        self.play_sound(&format!("sound:{SPRAY_ERASE_SOUND}"), 0.90);
                     }
                     self.last_event = format!("轮盘命令：清除 {n} 张喷漆");
                     self.push_toast(

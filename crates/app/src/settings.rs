@@ -15,7 +15,9 @@ use lolping_core::binding::{
     detect_conflicts, format_trigger, Binding, BindingTarget, CancelPolicy, KeyChord,
     ModifierSpec, MouseButton, TriggerMode,
 };
-use lolping_core::catalog::{ALL_EMOTES, ALL_PINGS, BUILTIN_SPRAYS, SPRAY_SOUND, TICK_SOUND};
+use lolping_core::catalog::{
+    ALL_EMOTES, ALL_PINGS, BUILTIN_SPRAYS, SPRAY_ERASE_SOUND, SPRAY_SOUND, TICK_SOUND,
+};
 use lolping_core::config::{AppConfig, CustomSprayItem, UiThemeMode};
 use lolping_core::wheel::{
     SlotAction, SubWheelOpenMode, WheelCommand, WheelDef, WheelId, WheelSlot,
@@ -3087,17 +3089,27 @@ impl SettingsView {
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row("喷罐加压音", Some("喷涂瓦罗兰特喷漆时播放气雾「呲——」音效"), p)
+                        self.mac_row("喷漆与擦除音效", Some("喷涂时播放气雾声，擦除 / 清屏时播放轻柔擦除消散音"), p)
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
-                                    .child(self.mac_btn("snd-test-spray", "试听", p).on_click(
+                                    .gap(px(8.0))
+                                    .child(self.mac_btn("snd-test-spray", "试听喷涂", p).on_click(
                                         cx.listener(|this, _, _, _| {
                                             if let Ok(g) = this.shared.lock() {
                                                 g.play_sound(&format!("sound:{SPRAY_SOUND}"), 0.85);
+                                            }
+                                        }),
+                                    ))
+                                    .child(self.mac_btn("snd-test-erase", "试听擦除", p).on_click(
+                                        cx.listener(|this, _, _, _| {
+                                            if let Ok(g) = this.shared.lock() {
+                                                g.play_sound(
+                                                    &format!("sound:{SPRAY_ERASE_SOUND}"),
+                                                    0.85,
+                                                );
                                             }
                                         }),
                                     ))
