@@ -92,7 +92,7 @@ mod integration_tests {
         assert_eq!(
             resolved.1,
             SlotAction::Spray {
-                spray_id: "default_missing".into()
+                spray_id: "val_revive_jett".into()
             }
         );
     }

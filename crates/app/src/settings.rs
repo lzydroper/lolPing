@@ -1,4 +1,6 @@
+use std::f32::consts::TAU;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::switch::Switch;
@@ -9,19 +11,23 @@ use gpui_kit::{
 };
 use lolping_audio::MAX_CONCURRENT_VOICES;
 use lolping_core::binding::{
-    detect_conflicts, format_trigger, vk, Binding, BindingTarget, CancelPolicy, KeyChord,
-    ModifierSide, ModifierSpec, MouseButton, TriggerMode,
+    detect_conflicts, format_trigger, Binding, BindingTarget, CancelPolicy, KeyChord,
+    ModifierSpec, MouseButton, TriggerMode,
 };
 use lolping_core::catalog::{ALL_EMOTES, ALL_PINGS, BUILTIN_SPRAYS};
 use lolping_core::config::{AppConfig, CustomSprayItem, UiThemeMode};
 use lolping_core::wheel::{
     SlotAction, SubWheelOpenMode, WheelCommand, WheelDef, WheelId, WheelSlot,
 };
-use lolping_win_hook::{list_running_apps, pick_image_file_dialog};
+use lolping_win_hook::{
+    list_running_apps, pick_image_file_dialog, CaptureEvent, CaptureOptions,
+};
 
 use crate::state::{
-    resolve_ping_texture, resolve_slot_icon, resolve_spray_image, slot_display_name, AppState,
+    resolve_emote_image, resolve_ping_texture, resolve_slot_icon, resolve_spray_image,
+    slot_display_name, AppState,
 };
+use crate::wheel_gfx::WheelGfxCache;
 
 /// Apple macOS Sequoia System Settings color tokens (high-contrast Light & Dark).
 #[derive(Clone, Copy)]
@@ -157,7 +163,7 @@ impl SettingsTab {
             Self::General => "通用与音频",
             Self::Bindings => "快捷键与触发",
             Self::Wheels => "轮盘与二级菜单",
-            Self::Sprays => "喷漆与表情",
+            Self::Sprays => "喷漆设置",
             Self::Exceptions => "例外应用",
         }
     }
@@ -165,9 +171,9 @@ impl SettingsTab {
     fn subtitle(self) -> &'static str {
         match self {
             Self::General => "外观主题、全局开关、信号尺寸与音频池参数",
-            Self::Bindings => "自由组合左/右/中/侧键与 Win/Alt/Ctrl/任意按键",
-            Self::Wheels => "混合信号、表情、喷漆与二级嵌套子轮盘布局",
-            Self::Sprays => "Valorant / CS2 风格桌面残留喷漆队列与自定义图库",
+            Self::Bindings => "点击按键框实时录制任意键鼠组合，支持区分左右修饰键",
+            Self::Wheels => "左侧点选轮盘扇区或中心，右侧总览资产池一键替换并试播",
+            Self::Sprays => "VALORANT 风格桌面残留喷漆队列、气溶胶雾效配色与尺寸",
             Self::Exceptions => "前台运行指定应用时自动完全退让，不拦截任何操作",
         }
     }
@@ -187,18 +193,73 @@ impl SettingsTab {
             Self::General => rgb(0x8E8E93),
             Self::Bindings => rgb(0x007AFF),
             Self::Wheels => rgb(0xAF52DE),
-            Self::Sprays => rgb(0xFF9500),
+            Self::Sprays => rgb(0xFF4655),
             Self::Exceptions => rgb(0xFF3B30),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolCategory {
+    Pings,
+    Sprays,
+    Emotes,
+    SubWheels,
+    Commands,
+    Empty,
+}
+
+impl PoolCategory {
+    fn all() -> &'static [Self] {
+        &[
+            Self::Pings,
+            Self::Sprays,
+            Self::Emotes,
+            Self::SubWheels,
+            Self::Commands,
+            Self::Empty,
+        ]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pings => "信号",
+            Self::Sprays => "瓦罗兰特喷漆",
+            Self::Emotes => "表情",
+            Self::SubWheels => "二级轮盘",
+            Self::Commands => "指令",
+            Self::Empty => "空",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WheelSelection {
+    Slot(usize),
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingDropdown {
+    Mode(usize),
+    Target(usize),
 }
 
 pub struct SettingsView {
     pub shared: Arc<Mutex<AppState>>,
     active_tab: SettingsTab,
     selected_wheel_idx: usize,
+    wheel_selection: WheelSelection,
+    pool_category: PoolCategory,
+    wheel_preview_gfx: WheelGfxCache,
     running_apps: Vec<String>,
     synced_theme: Option<UiThemeMode>,
+    /// Index of binding currently listening for real-time OS key/mouse capture.
+    recording_binding_idx: Option<usize>,
+    /// Whether live capture distinguishes Left vs Right modifiers (LWin/RWin, LAlt/RAlt...).
+    distinguish_sides: bool,
+    /// Open inline direct picker panel for a binding's mode or target.
+    open_dropdown: Option<BindingDropdown>,
 }
 
 impl SettingsView {
@@ -207,13 +268,179 @@ impl SettingsView {
             shared,
             active_tab: SettingsTab::General,
             selected_wheel_idx: 0,
+            wheel_selection: WheelSelection::Slot(0),
+            pool_category: PoolCategory::Pings,
+            wheel_preview_gfx: WheelGfxCache::default(),
             running_apps: list_running_apps(),
             synced_theme: None,
+            recording_binding_idx: None,
+            distinguish_sides: false,
+            open_dropdown: None,
         }
+    }
+
+    fn stop_recording(&mut self) {
+        if self.recording_binding_idx.take().is_some() {
+            if let Ok(g) = self.shared.lock() {
+                if let Some(h) = &g.hook {
+                    h.stop_capture();
+                }
+            }
+        }
+    }
+
+    fn start_recording(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.stop_recording();
+        self.open_dropdown = None;
+
+        let (hook_opt, allow_mouse) = {
+            let Ok(g) = self.shared.lock() else {
+                return;
+            };
+            let allow_mouse = g
+                .config
+                .bindings
+                .get(idx)
+                .map(|b| !matches!(b.trigger, TriggerMode::InstantHotkey { .. }))
+                .unwrap_or(true);
+            (g.hook.clone(), allow_mouse)
+        };
+
+        let Some(hook) = hook_opt else {
+            return;
+        };
+
+        let rx = hook.start_capture(CaptureOptions {
+            distinguish_sides: self.distinguish_sides,
+            allow_mouse,
+        });
+        self.recording_binding_idx = Some(idx);
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            match rx.try_recv() {
+                Ok(ev) => {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.recording_binding_idx == Some(idx) {
+                            this.recording_binding_idx = None;
+                            this.apply_captured_event(idx, ev);
+                            cx.notify();
+                        }
+                    });
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.recording_binding_idx == Some(idx) {
+                            this.recording_binding_idx = None;
+                            cx.notify();
+                        }
+                    });
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let still_active = weak
+                        .read_with(cx, |this, _| this.recording_binding_idx == Some(idx))
+                        .unwrap_or(false);
+                    if !still_active {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_captured_event(&mut self, idx: usize, ev: CaptureEvent) {
+        if matches!(ev, CaptureEvent::Cancelled) {
+            return;
+        }
+        if let Ok(mut g) = self.shared.lock() {
+            if let Some(binding) = g.config.bindings.get_mut(idx) {
+                match ev {
+                    CaptureEvent::Cancelled => {}
+                    CaptureEvent::MouseChord { chord, button } => {
+                        if chord.is_empty() {
+                            binding.trigger = TriggerMode::MouseDrag { button };
+                        } else if matches!(binding.target, BindingTarget::EraseSprayAtCursor)
+                            || matches!(binding.trigger, TriggerMode::KeyClick { .. })
+                        {
+                            binding.trigger = TriggerMode::KeyClick { chord, button };
+                        } else {
+                            binding.trigger = TriggerMode::KeyDrag { chord, button };
+                        }
+                    }
+                    CaptureEvent::KeyChord(chord) => {
+                        let prefer_instant = matches!(
+                            binding.target,
+                            BindingTarget::ToggleEnabled
+                                | BindingTarget::ClearAllSprays
+                                | BindingTarget::QuickAction { .. }
+                        ) || matches!(
+                            binding.trigger,
+                            TriggerMode::InstantHotkey { .. }
+                        );
+                        if prefer_instant {
+                            binding.trigger = TriggerMode::InstantHotkey { chord };
+                        } else if let TriggerMode::KeyToggle { confirm_button, .. } =
+                            binding.trigger
+                        {
+                            binding.trigger = TriggerMode::KeyToggle {
+                                chord,
+                                confirm_button,
+                            };
+                        } else {
+                            binding.trigger = TriggerMode::KeyHold { chord };
+                        }
+                    }
+                }
+                g.apply_config_change();
+            }
+        }
+    }
+
+    fn assign_action_to_selected_wheel_target(
+        &mut self,
+        action: SlotAction,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_idx = self.selected_wheel_idx;
+        let sel = self.wheel_selection;
+        if let Ok(mut g) = self.shared.lock() {
+            let valid_idx = cur_idx.min(g.config.wheels.len().saturating_sub(1));
+            if let Some(wh) = g.config.wheels.get_mut(valid_idx) {
+                match sel {
+                    WheelSelection::Slot(s_idx) => {
+                        if let Some(sl) = wh.slots.get_mut(s_idx) {
+                            sl.action = action.clone();
+                            sl.label = None;
+                            sl.accent_color = None;
+                        }
+                    }
+                    WheelSelection::Center => {
+                        wh.center_action = if matches!(action, SlotAction::Empty) {
+                            None
+                        } else {
+                            Some(action.clone())
+                        };
+                    }
+                }
+                g.apply_config_change();
+                if preview {
+                    g.spawn_preview_action(&action);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn mac_card(&self, p: MacPalette) -> gpui_kit::Div {
         div()
+            .w_full()
             .rounded(px(12.0))
             .bg(p.card_bg)
             .border_1()
@@ -234,6 +461,8 @@ impl SettingsView {
             .child(title)
     }
 
+    /// Overflow-safe macOS settings row: left text column flex-shrinks cleanly (`flex_1().min_w_0()`),
+    /// while right-side controls never get pushed off the card edge.
     fn mac_row(
         &self,
         title: impl Into<SharedString>,
@@ -241,6 +470,8 @@ impl SettingsView {
         p: MacPalette,
     ) -> gpui_kit::Div {
         let mut left = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(3.0))
@@ -252,18 +483,14 @@ impl SettingsView {
                     .child(title.into()),
             );
         if let Some(sub) = subtitle {
-            left = left.child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .child(sub),
-            );
+            left = left.child(div().text_xs().text_color(p.text_secondary).child(sub));
         }
         div()
+            .w_full()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(16.0))
+            .gap(px(14.0))
             .child(left)
     }
 
@@ -279,6 +506,7 @@ impl SettingsView {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         div()
             .id(id.into())
+            .flex_shrink_0()
             .px(px(11.0))
             .py(px(5.0))
             .rounded(px(7.0))
@@ -304,6 +532,7 @@ impl SettingsView {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         div()
             .id(id.into())
+            .flex_shrink_0()
             .px(px(12.0))
             .py(px(6.0))
             .rounded(px(7.0))
@@ -327,6 +556,7 @@ impl SettingsView {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         div()
             .id(id.into())
+            .flex_shrink_0()
             .px(px(11.0))
             .py(px(5.0))
             .rounded(px(7.0))
@@ -344,7 +574,6 @@ impl SettingsView {
             .child(label.into())
     }
 
-    /// Apple-style progress bar + value pill + crisp `−` / `+` stepper controls.
     fn mac_meter_stepper<F1, F2>(
         &self,
         minus_id: &'static str,
@@ -359,9 +588,10 @@ impl SettingsView {
         F1: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
         F2: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
     {
-        let bar_w = 88.0f32;
+        let bar_w = 72.0f32;
         let fill_w = (bar_w * ratio_01.clamp(0.0, 1.0)).max(4.0);
         div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -382,7 +612,7 @@ impl SettingsView {
             )
             .child(
                 div()
-                    .min_w(px(52.0))
+                    .min_w(px(46.0))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
@@ -469,13 +699,13 @@ impl SettingsView {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .bg(if active { p.accent } else { rgba(0x00000000) })
-                    .hover(move |s| {
-                        s.bg(if active { p.accent } else { p.nav_hover })
-                    })
+                    .hover(move |s| s.bg(if active { p.accent } else { p.nav_hover }))
                     .flex()
                     .items_center()
                     .gap(px(10.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stop_recording();
+                        this.open_dropdown = None;
                         this.active_tab = tab;
                         if tab == SettingsTab::Exceptions {
                             this.running_apps = list_running_apps();
@@ -483,7 +713,6 @@ impl SettingsView {
                         cx.notify();
                     }))
                     .child(
-                        // Classic macOS System Settings colored rounded-square icon badge
                         div()
                             .w(px(24.0))
                             .h(px(24.0))
@@ -510,17 +739,12 @@ impl SettingsView {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(if active {
-                                rgb(0xFFFFFF)
-                            } else {
-                                p.text_primary
-                            })
+                            .text_color(if active { rgb(0xFFFFFF) } else { p.text_primary })
                             .child(tab.title()),
                     ),
             );
         }
 
-        // Compact Light / Dark segmented switcher at bottom of sidebar
         let theme_seg = div()
             .p(px(3.0))
             .rounded(px(8.0))
@@ -593,7 +817,8 @@ impl SettingsView {
             );
 
         div()
-            .w(px(228.0))
+            .w(px(220.0))
+            .flex_shrink_0()
             .h_full()
             .bg(p.sidebar_bg)
             .border_r_1()
@@ -609,7 +834,6 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(16.0))
                     .child(
-                        // App identity header card
                         div()
                             .px(px(8.0))
                             .py(px(6.0))
@@ -746,7 +970,7 @@ impl SettingsView {
                     .child(
                         self.mac_row(
                             "启用全局桌面信号轮盘",
-                            Some("默认 Alt + 左键拖拽呼出信号轮盘，Win + 右键拖拽呼出喷漆轮盘；Ctrl + Alt + P 随时暂停"),
+                            Some("默认 Alt + 左键拖拽呼出主轮盘，Win + 右键拖拽呼出瓦罗兰特喷漆轮盘"),
                             p,
                         )
                         .child(
@@ -765,7 +989,7 @@ impl SettingsView {
                     .child(
                         self.mac_row(
                             "独占全屏游戏自动退让",
-                            Some("检测到 D3D 独占全屏游戏时自动暂停拦截；普通最大化窗口（浏览器 / IDE）不受影响"),
+                            Some("检测到 D3D 独占全屏游戏时自动暂停；普通最大化窗口不受影响"),
                             p,
                         )
                         .child(
@@ -785,65 +1009,62 @@ impl SettingsView {
             .child(
                 self.mac_card(p)
                     .child(
-                        self.mac_row(
-                            "设置界面外观",
-                            Some("苹果 macOS 系统设置风格，支持浅色 / 深色即时切换"),
-                            p,
-                        )
-                        .child(
-                            div()
-                                .p(px(3.0))
-                                .rounded(px(8.0))
-                                .bg(p.seg_track)
-                                .flex()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .id("gen-theme-light")
-                                        .px(px(12.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .bg(if theme_mode == UiThemeMode::Light {
-                                            p.seg_active
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_primary)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.set_theme_mode(UiThemeMode::Light, window, cx);
-                                        }))
-                                        .child("浅色"),
-                                )
-                                .child(
-                                    div()
-                                        .id("gen-theme-dark")
-                                        .px(px(12.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .bg(if theme_mode == UiThemeMode::Dark {
-                                            p.seg_active
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_primary)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.set_theme_mode(UiThemeMode::Dark, window, cx);
-                                        }))
-                                        .child("深色"),
-                                ),
-                        ),
+                        self.mac_row("设置界面外观", Some("支持苹果浅色 / 深色模式即时切换"), p)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .p(px(3.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.seg_track)
+                                    .flex()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .id("gen-theme-light")
+                                            .px(px(12.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(if theme_mode == UiThemeMode::Light {
+                                                p.seg_active
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_theme_mode(UiThemeMode::Light, window, cx);
+                                            }))
+                                            .child("浅色"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("gen-theme-dark")
+                                            .px(px(12.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(if theme_mode == UiThemeMode::Dark {
+                                                p.seg_active
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_theme_mode(UiThemeMode::Dark, window, cx);
+                                            }))
+                                            .child("深色"),
+                                    ),
+                            ),
                     )
                     .child(self.mac_divider(p))
                     .child(
                         self.mac_row(
                             "轮盘扇区显示文字标签",
-                            Some("默认关闭，1:1 还原英雄联盟纯净大图标风格（选中项名称固定显示在轮盘中心）"),
+                            Some("默认关闭，保留清爽全彩大图标（悬停项名称显示在中心圆盘）"),
                             p,
                         )
                         .child(
@@ -862,7 +1083,7 @@ impl SettingsView {
                     .child(
                         self.mac_row(
                             "色盲模式信号贴图",
-                            Some("切换为英雄联盟色盲高对比贴图与光环配色（粉 / 酸橙 / 柠檬黄 / 亮蓝）"),
+                            Some("切换为英雄联盟色盲高对比贴图与光环配色"),
                             p,
                         )
                         .child(
@@ -882,7 +1103,7 @@ impl SettingsView {
             .child(
                 self.mac_card(p)
                     .child(
-                        self.mac_row("主音量", Some("所有信号、切槽与喷漆原声共享此音量"), p)
+                        self.mac_row("主音量", Some("信号、切槽与喷罐原声共享音量"), p)
                             .child(self.mac_meter_stepper(
                                 "vol-down",
                                 "vol-up",
@@ -907,7 +1128,7 @@ impl SettingsView {
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row("全部静音", Some("关闭所有提示音（不影响视觉特效）"), p)
+                        self.mac_row("全部静音", Some("关闭所有提示音（保留视觉特效）"), p)
                             .child(Switch::new("sw-mute").checked(muted).on_click(cx.listener(
                                 |this, checked: &bool, _, cx| {
                                     if let Ok(mut g) = this.shared.lock() {
@@ -920,7 +1141,7 @@ impl SettingsView {
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row("切槽滴答音效", Some("在轮盘各扇区之间滑动时播放原版 button.wav"), p)
+                        self.mac_row("切槽滴答音效", Some("在轮盘扇区之间滑动时播放 button.wav"), p)
                             .child(
                                 Switch::new("sw-tick")
                                     .checked(tick_sound)
@@ -935,9 +1156,10 @@ impl SettingsView {
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row("信号图标尺寸", Some("控制释放后桌面信号贴图与冲击波半径"), p)
+                        self.mac_row("信号图标尺寸", Some("释放后桌面信号贴图与冲击波半径"), p)
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
@@ -950,7 +1172,8 @@ impl SettingsView {
                                         cx.listener(|this, _, _, cx| {
                                             if let Ok(mut g) = this.shared.lock() {
                                                 g.config.ping_size_px =
-                                                    (g.config.ping_size_px - 10.0).clamp(60.0, 220.0);
+                                                    (g.config.ping_size_px - 10.0)
+                                                        .clamp(60.0, 220.0);
                                                 g.apply_config_change();
                                             }
                                             cx.notify();
@@ -958,13 +1181,14 @@ impl SettingsView {
                                         cx.listener(|this, _, _, cx| {
                                             if let Ok(mut g) = this.shared.lock() {
                                                 g.config.ping_size_px =
-                                                    (g.config.ping_size_px + 10.0).clamp(60.0, 220.0);
+                                                    (g.config.ping_size_px + 10.0)
+                                                        .clamp(60.0, 220.0);
                                                 g.apply_config_change();
                                             }
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(self.mac_btn("psz-preview", "试发信号", p).on_click(
+                                    .child(self.mac_btn("psz-preview", "试发", p).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             if let Ok(mut g) = this.shared.lock() {
                                                 g.spawn_preview_ping("missing");
@@ -976,7 +1200,7 @@ impl SettingsView {
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row("信号停留时长", Some("单个信号的完整弹跳与淡出时间"), p)
+                        self.mac_row("信号停留时长", Some("单个信号的弹跳与淡出时间"), p)
                             .child(self.mac_meter_stepper(
                                 "pdur-down",
                                 "pdur-up",
@@ -1003,7 +1227,7 @@ impl SettingsView {
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row("拖拽判定阈值", Some("移动超过该像素才展开轮盘，短按自动回放原操作"), p)
+                        self.mac_row("拖拽判定阈值", Some("移动超过该像素才展开轮盘"), p)
                             .child(self.mac_meter_stepper(
                                 "drag-down",
                                 "drag-up",
@@ -1049,7 +1273,11 @@ impl SettingsView {
                             ))
                             .child(self.telemetry_pill(
                                 "已加载音效",
-                                format!("{} 条（上限 {} 并发）", st.sound_bank.loaded_count(), MAX_CONCURRENT_VOICES),
+                                format!(
+                                    "{} 条（上限 {} 并发）",
+                                    st.sound_bank.loaded_count(),
+                                    MAX_CONCURRENT_VOICES
+                                ),
                                 p,
                             ))
                             .child(self.telemetry_pill(
@@ -1108,57 +1336,103 @@ impl SettingsView {
     ) -> impl IntoElement {
         let bindings = st.config.bindings.clone();
         let conflicts = detect_conflicts(&bindings);
-        let wheel_ids: Vec<WheelId> = st.config.wheels.iter().map(|w| w.id.clone()).collect();
+        let wheels_meta: Vec<(WheelId, String)> = st
+            .config
+            .wheels
+            .iter()
+            .map(|w| (w.id.clone(), w.name.clone()))
+            .collect();
 
         let mut list = div().flex().flex_col().gap(px(10.0));
         for (idx, b) in bindings.iter().enumerate() {
+            let is_rec = self.recording_binding_idx == Some(idx);
             let trig_str = format_trigger(&b.trigger);
-            let target_str = match &b.target {
-                BindingTarget::OpenWheel { wheel_id } => format!("打开轮盘：{}", wheel_id.0),
-                BindingTarget::QuickAction { action } => {
-                    format!("动作：{}", slot_display_name(action, None))
-                }
-                BindingTarget::ToggleEnabled => "全局启用 / 暂停".into(),
-                BindingTarget::ClearAllSprays => "一键清空屏幕所有喷漆".into(),
-                BindingTarget::EraseSprayAtCursor => "擦除光标处顶层喷漆".into(),
-            };
-            let wheel_ids_c = wheel_ids.clone();
+            let mode_label = trigger_mode_label(&b.trigger);
+            let target_str = format_binding_target(&b.target, &wheels_meta);
+            let mode_open = self.open_dropdown == Some(BindingDropdown::Mode(idx));
+            let target_open = self.open_dropdown == Some(BindingDropdown::Target(idx));
+            let is_drag = matches!(
+                b.trigger,
+                TriggerMode::KeyDrag { .. } | TriggerMode::MouseDrag { .. }
+            );
+            let has_click_action = b.click_action.is_some();
 
-            list = list.child(
-                self.mac_card(p)
+            // Clickable Live Recorder keycap button
+            let keycap_box = div()
+                .id(SharedString::from(format!("b-rec-{idx}")))
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .bg(if is_rec {
+                    rgba(0x007AFF1E)
+                } else {
+                    p.keycap_bg
+                })
+                .border_1()
+                .border_color(if is_rec { p.accent } else { p.keycap_border })
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.recording_binding_idx == Some(idx) {
+                        this.stop_recording();
+                        cx.notify();
+                    } else {
+                        this.start_recording(idx, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_rec { p.accent } else { p.text_primary })
+                        .child(if is_rec {
+                            "请按下目标按键或鼠标组合…（Esc 取消）".to_string()
+                        } else {
+                            trig_str
+                        }),
+                );
+
+            let mut card = self.mac_card(p).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
+                            .gap(px(8.0))
+                            .child(keycap_box)
+                            .when(is_rec, |el| {
+                                el.child(
+                                    self.mac_btn(format!("b-rec-cancel-{idx}"), "取消", p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.stop_recording();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        // Crisp macOS keycap pill
-                                        div()
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(6.0))
-                                            .bg(p.keycap_bg)
-                                            .border_1()
-                                            .border_color(p.keycap_border)
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(trig_str),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_primary)
-                                            .child(target_str),
-                                    ),
-                            )
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(target_str.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
                             .child(
                                 Switch::new(SharedString::from(format!("b-en-{idx}")))
                                     .checked(b.enabled)
@@ -1172,8 +1446,18 @@ impl SettingsView {
                                         cx.notify();
                                     })),
                             ),
-                    )
-                    .child(self.mac_divider(p))
+                    ),
+            );
+
+            // Second compact control strip: Direct pickers (NOT cycling!) + Click-passthrough toggle + Delete
+            card = card.child(self.mac_divider(p)).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
@@ -1181,101 +1465,248 @@ impl SettingsView {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                self.mac_btn(format!("b-btn-{idx}"), "切换鼠标键", p)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Ok(mut g) = this.shared.lock() {
-                                            if let Some(item) = g.config.bindings.get_mut(idx) {
-                                                item.trigger = cycle_mouse_button(&item.trigger);
-                                                g.apply_config_change();
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
+                                self.mac_btn(
+                                    format!("b-pick-mode-{idx}"),
+                                    format!("模式：{mode_label} ▾"),
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.stop_recording();
+                                    let target = BindingDropdown::Mode(idx);
+                                    this.open_dropdown = if this.open_dropdown == Some(target) {
+                                        None
+                                    } else {
+                                        Some(target)
+                                    };
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                self.mac_btn(format!("b-mod-{idx}"), "切换修饰/按键", p)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Ok(mut g) = this.shared.lock() {
-                                            if let Some(item) = g.config.bindings.get_mut(idx) {
-                                                item.trigger = cycle_modifier(&item.trigger);
-                                                g.apply_config_change();
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
+                                self.mac_btn(
+                                    format!("b-pick-tgt-{idx}"),
+                                    format!("目标：{target_str} ▾"),
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.stop_recording();
+                                    let target = BindingDropdown::Target(idx);
+                                    this.open_dropdown = if this.open_dropdown == Some(target) {
+                                        None
+                                    } else {
+                                        Some(target)
+                                    };
+                                    cx.notify();
+                                })),
                             )
-                            .child(
-                                self.mac_btn(format!("b-mode-{idx}"), "切换触发模式", p)
+                            .when(is_drag, |el| {
+                                el.child(
+                                    self.mac_btn(
+                                        format!("b-click-act-{idx}"),
+                                        if has_click_action {
+                                            "短按：触发中心动作"
+                                        } else {
+                                            "短按：透传原点击"
+                                        },
+                                        p,
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Ok(mut g) = this.shared.lock() {
+                                            let default_center = g
+                                                .config
+                                                .bindings
+                                                .get(idx)
+                                                .and_then(|bd| match &bd.target {
+                                                    BindingTarget::OpenWheel { wheel_id } => g
+                                                        .config
+                                                        .wheels
+                                                        .iter()
+                                                        .find(|w| w.id == *wheel_id)
+                                                        .and_then(|w| w.center_action.clone()),
+                                                    _ => None,
+                                                })
+                                                .unwrap_or(SlotAction::Ping {
+                                                    ping_id: "generic".into(),
+                                                });
                                             if let Some(item) = g.config.bindings.get_mut(idx) {
-                                                item.trigger = cycle_mode(&item.trigger);
-                                                g.apply_config_change();
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                self.mac_btn(format!("b-tgt-{idx}"), "切换目标", p)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Ok(mut g) = this.shared.lock() {
-                                            if let Some(item) = g.config.bindings.get_mut(idx) {
-                                                item.target = match &item.target {
-                                                    BindingTarget::OpenWheel { wheel_id } => {
-                                                        if let Some(pos) = wheel_ids_c
-                                                            .iter()
-                                                            .position(|w| w == wheel_id)
-                                                        {
-                                                            if pos + 1 < wheel_ids_c.len() {
-                                                                BindingTarget::OpenWheel {
-                                                                    wheel_id: wheel_ids_c[pos + 1]
-                                                                        .clone(),
-                                                                }
-                                                            } else {
-                                                                BindingTarget::EraseSprayAtCursor
-                                                            }
-                                                        } else {
-                                                            BindingTarget::EraseSprayAtCursor
-                                                        }
-                                                    }
-                                                    BindingTarget::EraseSprayAtCursor => {
-                                                        BindingTarget::ClearAllSprays
-                                                    }
-                                                    BindingTarget::ClearAllSprays => {
-                                                        BindingTarget::ToggleEnabled
-                                                    }
-                                                    _ => BindingTarget::OpenWheel {
-                                                        wheel_id: wheel_ids_c
-                                                            .first()
-                                                            .cloned()
-                                                            .unwrap_or_else(|| {
-                                                                WheelId::new("ping_main")
-                                                            }),
-                                                    },
+                                                item.click_action = if item.click_action.is_some() {
+                                                    None
+                                                } else {
+                                                    Some(default_center)
                                                 };
                                                 g.apply_config_change();
                                             }
                                         }
                                         cx.notify();
                                     })),
-                            )
-                            .child(
-                                self.mac_danger_btn(format!("b-del-{idx}"), "删除", p)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Ok(mut g) = this.shared.lock() {
-                                            if g.config.bindings.len() > 1
-                                                && idx < g.config.bindings.len()
-                                            {
-                                                g.config.bindings.remove(idx);
-                                                g.apply_config_change();
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
+                                )
+                            }),
+                    )
+                    .child(
+                        self.mac_danger_btn(format!("b-del-{idx}"), "删除", p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stop_recording();
+                                this.open_dropdown = None;
+                                if let Ok(mut g) = this.shared.lock() {
+                                    if g.config.bindings.len() > 1
+                                        && idx < g.config.bindings.len()
+                                    {
+                                        g.config.bindings.remove(idx);
+                                        g.apply_config_change();
+                                    }
+                                }
+                                cx.notify();
+                            })),
                     ),
             );
+
+            // Expanded Direct Mode Picker (1-click choose any of the 6 modes!)
+            if mode_open {
+                let modes: &[(&'static str, TriggerMode)] = &[
+                    (
+                        "按键 + 鼠标拖拽",
+                        TriggerMode::KeyDrag {
+                            chord: extract_chord(&b.trigger)
+                                .unwrap_or_else(|| KeyChord::mods_only(ModifierSpec::alt())),
+                            button: extract_button(&b.trigger).unwrap_or(MouseButton::Left),
+                        },
+                    ),
+                    (
+                        "纯鼠标拖拽",
+                        TriggerMode::MouseDrag {
+                            button: extract_button(&b.trigger).unwrap_or(MouseButton::Right),
+                        },
+                    ),
+                    (
+                        "按键 + 鼠标点击",
+                        TriggerMode::KeyClick {
+                            chord: extract_chord(&b.trigger)
+                                .unwrap_or_else(|| KeyChord::mods_only(ModifierSpec::alt())),
+                            button: extract_button(&b.trigger).unwrap_or(MouseButton::Middle),
+                        },
+                    ),
+                    (
+                        "按住按键呼出",
+                        TriggerMode::KeyHold {
+                            chord: extract_chord(&b.trigger)
+                                .unwrap_or_else(|| KeyChord::key_only(0x14)),
+                        },
+                    ),
+                    (
+                        "点按切换呼出",
+                        TriggerMode::KeyToggle {
+                            chord: extract_chord(&b.trigger)
+                                .unwrap_or_else(|| KeyChord::key_only(0x14)),
+                            confirm_button: MouseButton::Left,
+                        },
+                    ),
+                    (
+                        "瞬间热键触发",
+                        TriggerMode::InstantHotkey {
+                            chord: extract_chord(&b.trigger)
+                                .unwrap_or_else(|| KeyChord::new(ModifierSpec::alt(), 0x50)),
+                        },
+                    ),
+                ];
+
+                let mut grid = div()
+                    .p(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(p.tile_bg)
+                    .border_1()
+                    .border_color(p.card_border)
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0));
+                for (m_idx, (lbl, tm)) in modes.iter().enumerate() {
+                    let is_cur = std::mem::discriminant(&b.trigger) == std::mem::discriminant(tm);
+                    let tm_c = tm.clone();
+                    grid = grid.child(
+                        div()
+                            .id(SharedString::from(format!("b-mopt-{idx}-{m_idx}")))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(if is_cur { p.accent } else { p.btn_bg })
+                            .border_1()
+                            .border_color(if is_cur { p.accent } else { p.btn_border })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_cur { rgb(0xFFFFFF) } else { p.btn_text })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    if let Some(item) = g.config.bindings.get_mut(idx) {
+                                        item.trigger = tm_c.clone();
+                                        g.apply_config_change();
+                                    }
+                                }
+                                this.open_dropdown = None;
+                                cx.notify();
+                            }))
+                            .child(*lbl),
+                    );
+                }
+                card = card.child(grid);
+            }
+
+            // Expanded Direct Target Picker (1-click choose any wheel or system action!)
+            if target_open {
+                let mut opts: Vec<(String, BindingTarget)> = wheels_meta
+                    .iter()
+                    .map(|(wid, name)| {
+                        (
+                            format!("轮盘：{name}"),
+                            BindingTarget::OpenWheel {
+                                wheel_id: wid.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                opts.push(("擦除光标处喷漆".into(), BindingTarget::EraseSprayAtCursor));
+                opts.push(("一键清空所有喷漆".into(), BindingTarget::ClearAllSprays));
+                opts.push(("全局启用 / 暂停".into(), BindingTarget::ToggleEnabled));
+
+                let mut grid = div()
+                    .p(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(p.tile_bg)
+                    .border_1()
+                    .border_color(p.card_border)
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0));
+                for (t_idx, (lbl, tgt)) in opts.into_iter().enumerate() {
+                    let is_cur = b.target == tgt;
+                    grid = grid.child(
+                        div()
+                            .id(SharedString::from(format!("b-topt-{idx}-{t_idx}")))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(if is_cur { p.accent } else { p.btn_bg })
+                            .border_1()
+                            .border_color(if is_cur { p.accent } else { p.btn_border })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_cur { rgb(0xFFFFFF) } else { p.btn_text })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    if let Some(item) = g.config.bindings.get_mut(idx) {
+                                        item.target = tgt.clone();
+                                        g.apply_config_change();
+                                    }
+                                }
+                                this.open_dropdown = None;
+                                cx.notify();
+                            }))
+                            .child(lbl),
+                    );
+                }
+                card = card.child(grid);
+            }
+
+            list = list.child(card);
         }
 
         div()
@@ -1284,18 +1715,37 @@ impl SettingsView {
             .gap(px(14.0))
             .child(
                 div()
+                    .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .child(self.mac_section_title("快捷键与鼠标触发绑定（自动规避取消键冲突）", p))
+                    .gap(px(10.0))
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                Switch::new("b-distinguish-sides")
+                                    .checked(self.distinguish_sides)
+                                    .label("录制时区分左右修饰键（LWin / RWin / LAlt / RAlt）")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.distinguish_sides = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
                             .flex()
                             .gap(px(8.0))
                             .child(
                                 self.mac_primary_btn("b-add", "+ 新增绑定", p).on_click(
                                     cx.listener(|this, _, _, cx| {
-                                        if let Ok(mut g) = this.shared.lock() {
+                                        this.stop_recording();
+                                        let new_idx = if let Ok(mut g) = this.shared.lock() {
                                             let n = g.config.bindings.len() + 1;
                                             let first_w = g
                                                 .config
@@ -1316,14 +1766,21 @@ impl SettingsView {
                                                 },
                                             });
                                             g.apply_config_change();
+                                            Some(g.config.bindings.len() - 1)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(i) = new_idx {
+                                            this.start_recording(i, cx);
                                         }
-                                        cx.notify();
                                     }),
                                 ),
                             )
                             .child(
                                 self.mac_btn("b-reset", "恢复默认", p).on_click(cx.listener(
                                     |this, _, _, cx| {
+                                        this.stop_recording();
+                                        this.open_dropdown = None;
                                         if let Ok(mut g) = this.shared.lock() {
                                             g.config.bindings = AppConfig::default().bindings;
                                             g.apply_config_change();
@@ -1360,22 +1817,37 @@ impl SettingsView {
             .child(list)
     }
 
+    /// Authentic 2-Pane Visual Wheel Editor (inspired by original `WheelEditor.tsx`):
+    /// - Left: Interactive clickable wheel preview with real sector icons & clickable center hub
+    /// - Right: Categorized Asset Pool overview (Pings / VALORANT Sprays / Emotes / SubWheels / Commands / Empty)
+    ///   Click any pool item to assign immediately to the selected slot + preview live!
     fn render_wheels(
-        &self,
+        &mut self,
         cx: &mut Context<Self>,
         st: &AppState,
         p: MacPalette,
     ) -> impl IntoElement {
         let wheels = st.config.wheels.clone();
-        let all_ids: Vec<WheelId> = wheels.iter().map(|w| w.id.clone()).collect();
         let cur_idx = self
             .selected_wheel_idx
             .min(wheels.len().saturating_sub(1));
+        let colorblind = st.config.colorblind_pings;
+        let assets_dir = st.assets_dir.clone();
+        let custom_sprays = st.config.custom_sprays.clone();
 
-        let mut tabs = div().flex().flex_wrap().items_center().gap(px(8.0));
+        // Top wheel selector tabs + actions
+        let mut wheel_bar = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0));
+
+        let mut tab_pills = div().flex().flex_wrap().items_center().gap(px(6.0));
         for (i, w) in wheels.iter().enumerate() {
             let active = i == cur_idx;
-            tabs = tabs.child(
+            tab_pills = tab_pills.child(
                 div()
                     .id(SharedString::from(format!("w-sel-{i}")))
                     .px(px(12.0))
@@ -1390,222 +1862,129 @@ impl SettingsView {
                     .text_color(if active { rgb(0xFFFFFF) } else { p.btn_text })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_wheel_idx = i;
+                        this.wheel_selection = WheelSelection::Slot(0);
                         cx.notify();
                     }))
                     .child(format!("{} ({} 槽)", w.name, w.slots.len())),
             );
         }
-        tabs = tabs.child(
-            self.mac_primary_btn("w-new", "+ 新建轮盘", p)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Ok(mut g) = this.shared.lock() {
-                        let idx = g.config.wheels.len() + 1;
-                        g.config.wheels.push(WheelDef {
-                            id: WheelId::new(format!("custom_wheel_{idx}")),
-                            name: format!("自定义轮盘 {idx}"),
-                            size_px: 520.0,
-                            dead_zone_ratio: 0.287,
-                            slots: vec![
-                                WheelSlot {
-                                    label: None,
-                                    accent_color: None,
-                                    action: SlotAction::Ping {
-                                        ping_id: "missing".into(),
+
+        let mut right_actions = div().flex_shrink_0().flex().items_center().gap(px(6.0));
+        right_actions = right_actions
+            .child(
+                self.mac_primary_btn("w-new", "+ 新建轮盘", p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Ok(mut g) = this.shared.lock() {
+                            let idx = g.config.wheels.len() + 1;
+                            g.config.wheels.push(WheelDef {
+                                id: WheelId::new(format!("custom_wheel_{idx}")),
+                                name: format!("自定义轮盘 {idx}"),
+                                size_px: 520.0,
+                                dead_zone_ratio: 0.287,
+                                slots: vec![
+                                    WheelSlot {
+                                        label: None,
+                                        accent_color: None,
+                                        action: SlotAction::Spray {
+                                            spray_id: "val_revive_jett".into(),
+                                        },
                                     },
-                                },
-                                WheelSlot {
-                                    label: None,
-                                    accent_color: None,
-                                    action: SlotAction::Spray {
-                                        spray_id: "default_missing".into(),
+                                    WheelSlot {
+                                        label: None,
+                                        accent_color: None,
+                                        action: SlotAction::Spray {
+                                            spray_id: "val_clutch".into(),
+                                        },
                                     },
-                                },
-                                WheelSlot {
-                                    label: None,
-                                    accent_color: None,
-                                    action: SlotAction::Emote {
-                                        emote_ref: "facepalm".into(),
+                                    WheelSlot {
+                                        label: None,
+                                        accent_color: None,
+                                        action: SlotAction::Spray {
+                                            spray_id: "val_wingman_dance".into(),
+                                        },
                                     },
-                                },
-                                WheelSlot {
-                                    label: None,
-                                    accent_color: None,
-                                    action: SlotAction::Command {
-                                        command: WheelCommand::ClearAllSprays,
+                                    WheelSlot {
+                                        label: None,
+                                        accent_color: None,
+                                        action: SlotAction::Command {
+                                            command: WheelCommand::ClearAllSprays,
+                                        },
                                     },
-                                },
-                            ],
-                            center_action: None,
-                        });
-                        this.selected_wheel_idx = g.config.wheels.len() - 1;
-                        g.apply_config_change();
-                    }
-                    cx.notify();
-                })),
-        );
+                                ],
+                                center_action: None,
+                            });
+                            this.selected_wheel_idx = g.config.wheels.len() - 1;
+                            this.wheel_selection = WheelSelection::Slot(0);
+                            g.apply_config_change();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                self.mac_btn("w-reset-all", "恢复默认", p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Ok(mut g) = this.shared.lock() {
+                            g.config.wheels = AppConfig::default().wheels;
+                            g.apply_config_change();
+                        }
+                        this.selected_wheel_idx = 0;
+                        this.wheel_selection = WheelSelection::Slot(0);
+                        cx.notify();
+                    })),
+            );
+        if wheels.len() > 1 {
+            right_actions = right_actions.child(
+                self.mac_danger_btn("w-del-cur", "删除轮盘", p)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Ok(mut g) = this.shared.lock() {
+                            if g.config.wheels.len() > 1 && cur_idx < g.config.wheels.len() {
+                                g.config.wheels.remove(cur_idx);
+                                g.apply_config_change();
+                            }
+                        }
+                        this.selected_wheel_idx = cur_idx.saturating_sub(1);
+                        this.wheel_selection = WheelSelection::Slot(0);
+                        cx.notify();
+                    })),
+            );
+        }
 
-        let mut body = div().flex().flex_col().gap(px(14.0)).child(tabs);
+        wheel_bar = wheel_bar.child(tab_pills).child(right_actions);
 
-        if let Some(w) = wheels.get(cur_idx) {
-            let cur_wheel_id = w.id.clone();
-            let sz_px = w.size_px.round() as i32;
+        let mut root = div().flex().flex_col().gap(px(12.0)).child(wheel_bar);
 
-            let mut slot_rows = div().flex().flex_col().gap(px(8.0));
-            for (s_idx, slot) in w.slots.iter().enumerate() {
-                let kind_badge = match &slot.action {
-                    SlotAction::Ping { .. } => ("信号", rgb(0x007AFF)),
-                    SlotAction::Emote { .. } => ("表情", rgb(0x30B0C7)),
-                    SlotAction::Spray { .. } => ("喷漆", rgb(0xFF9500)),
-                    SlotAction::SubWheel { .. } => ("二级轮盘", rgb(0xAF52DE)),
-                    SlotAction::Command { .. } => ("指令", rgb(0xFF3B30)),
-                    SlotAction::Empty => ("空", rgb(0x8E8E93)),
-                };
-                let name = slot_display_name(&slot.action, slot.label.as_deref());
-                let icon_path = resolve_slot_icon(
-                    &slot.action,
-                    st.config.colorblind_pings,
-                    &st.assets_dir,
-                    &st.config.custom_sprays,
-                );
-                let all_ids_c = all_ids.clone();
-                let cur_wid_c = cur_wheel_id.clone();
-                let all_ids_c2 = all_ids.clone();
-                let cur_wid_c2 = cur_wheel_id.clone();
+        let Some(w) = wheels.get(cur_idx) else {
+            return root;
+        };
 
-                let mut row = div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(10.0))
-                    .bg(p.tile_bg)
-                    .border_1()
-                    .border_color(p.card_border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0));
+        let n = w.slots.len().max(1);
+        let sel = match self.wheel_selection {
+            WheelSelection::Slot(i) if i < n => WheelSelection::Slot(i),
+            WheelSelection::Center => WheelSelection::Center,
+            _ => WheelSelection::Slot(0),
+        };
+        let sz_px = w.size_px.round() as i32;
 
-                let mut left = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .w(px(22.0))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child(format!("#{}", s_idx + 1)),
-                    );
-                if let Some(path) = icon_path {
-                    left = left.child(
-                        div()
-                            .w(px(34.0))
-                            .h(px(34.0))
-                            .rounded(px(8.0))
-                            .bg(rgba(0x11292CE0))
-                            .border_1()
-                            .border_color(rgba(0xC8AA6E88))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(path)
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .object_fit(ObjectFit::Contain),
-                            ),
-                    );
-                }
-                left = left
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(kind_badge.1)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .child(kind_badge.0),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child(name),
-                    );
-
-                row = row.child(left).child(
+        // Compact geometry controls strip (Wheel Size + Slot Count)
+        let geom_card = self.mac_card(p).child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(10.0))
                         .child(
-                            self.mac_btn(format!("s-kind-{cur_idx}-{s_idx}"), "换类型", p)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                            if let Some(sl) = wh.slots.get_mut(s_idx) {
-                                                sl.action = cycle_slot_kind(
-                                                    &sl.action,
-                                                    &cur_wid_c,
-                                                    &all_ids_c,
-                                                );
-                                                sl.label = None;
-                                                g.apply_config_change();
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            self.mac_btn(format!("s-item-{cur_idx}-{s_idx}"), "换素材", p)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        let custom = g.config.custom_sprays.clone();
-                                        if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                            if let Some(sl) = wh.slots.get_mut(s_idx) {
-                                                sl.action = cycle_slot_item(
-                                                    &sl.action,
-                                                    &cur_wid_c2,
-                                                    &all_ids_c2,
-                                                    &custom,
-                                                );
-                                                sl.label = None;
-                                                g.apply_config_change();
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            self.mac_danger_btn(format!("s-del-{cur_idx}-{s_idx}"), "×", p)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                            if wh.slots.len() > 2 && s_idx < wh.slots.len() {
-                                                wh.slots.remove(s_idx);
-                                                g.apply_config_change();
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                );
-                slot_rows = slot_rows.child(row);
-            }
-
-            body = body.child(
-                self.mac_card(p)
-                    .child(
-                        self.mac_row(
-                            format!("{} — 轮盘直径", w.name),
-                            Some("支持 4~12 个异构槽位；二级轮盘在悬停 150ms 或外推边缘时自动展开"),
-                            p,
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child("轮盘直径"),
                         )
                         .child(self.mac_meter_stepper(
                             "wsz-down",
@@ -1632,37 +2011,692 @@ impl SettingsView {
                                 cx.notify();
                             }),
                         )),
-                    )
-                    .child(self.mac_divider(p))
-                    .child(slot_rows)
-                    .child(
-                        div().flex().justify_end().child(
-                            self.mac_primary_btn("s-add-slot", "+ 添加槽位", p)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child("槽位数量"),
+                        )
+                        .child(self.mac_meter_stepper(
+                            "wcnt-down",
+                            "wcnt-up",
+                            format!("{n} 槽"),
+                            (n as f32 - 4.0) / 8.0,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                        if wh.slots.len() > 4 {
+                                            wh.slots.pop();
+                                            g.apply_config_change();
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                            cx.listener(move |this, _, _, cx| {
+                                if let Ok(mut g) = this.shared.lock() {
+                                    if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                        if wh.slots.len() < 12 {
+                                            wh.slots.push(WheelSlot {
+                                                label: None,
+                                                accent_color: None,
+                                                action: SlotAction::Empty,
+                                            });
+                                            g.apply_config_change();
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        );
+        root = root.child(geom_card);
+
+        // === LEFT PANE: Interactive Visual Wheel Diagram (290x290) ===
+        let editor_sz = 290.0f32;
+        let half = editor_sz * 0.5;
+        let inner_r = half * w.dead_zone_ratio.clamp(0.1, 0.7);
+        let outer_r = half * 0.627;
+        let icon_r = (inner_r + outer_r) * 0.5;
+        let spray_cnt = w
+            .slots
+            .iter()
+            .filter(|s| matches!(s.action, SlotAction::Spray { .. }))
+            .count();
+        let is_val_style = spray_cnt > 0 && spray_cnt * 2 >= n;
+        let preview_tex =
+            self.wheel_preview_gfx
+                .wheel_base(editor_sz, w.dead_zone_ratio, n, is_val_style, false);
+
+        let mut wheel_canvas = div()
+            .relative()
+            .w(px(editor_sz))
+            .h(px(editor_sz))
+            .child(img(preview_tex).size_full().object_fit(ObjectFit::Contain));
+
+        let slice_rad = TAU / n as f32;
+        for (i, slot) in w.slots.iter().enumerate() {
+            let ang = -std::f32::consts::FRAC_PI_2 + slice_rad * (i as f32);
+            let cx_pos = half + icon_r * ang.cos();
+            let cy_pos = half + icon_r * ang.sin();
+            let is_sel = sel == WheelSelection::Slot(i);
+            let tile_sz = if n > 8 { 38.0 } else { 44.0 };
+            let icon_path = resolve_slot_icon(&slot.action, colorblind, &assets_dir, &custom_sprays);
+
+            let mut slot_btn = div()
+                .id(SharedString::from(format!("we-slot-{cur_idx}-{i}")))
+                .absolute()
+                .left(px(cx_pos - tile_sz * 0.5))
+                .top(px(cy_pos - tile_sz * 0.5))
+                .w(px(tile_sz))
+                .h(px(tile_sz))
+                .rounded(px(999.0))
+                .cursor_pointer()
+                .bg(if is_sel {
+                    rgba(0x007AFF44)
+                } else {
+                    rgba(0x00000028)
+                })
+                .border_2()
+                .border_color(if is_sel {
+                    rgb(0x38BDF8)
+                } else {
+                    rgba(0xFFFFFF24)
+                })
+                .hover(|s| s.bg(rgba(0xFFFFFF28)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.wheel_selection = WheelSelection::Slot(i);
+                    cx.notify();
+                }));
+
+            if let Some(path) = icon_path {
+                slot_btn = slot_btn.child(
+                    img(path)
+                        .w(px(tile_sz - 10.0))
+                        .h(px(tile_sz - 10.0))
+                        .object_fit(ObjectFit::Contain),
+                );
+            } else {
+                slot_btn = slot_btn.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(0xFFFFFF88))
+                        .child("空"),
+                );
+            }
+
+            wheel_canvas = wheel_canvas.child(slot_btn);
+        }
+
+        // Clickable Center Hub for `center_action`
+        let center_sel = sel == WheelSelection::Center;
+        let center_icon = w
+            .center_action
+            .as_ref()
+            .and_then(|a| resolve_slot_icon(a, colorblind, &assets_dir, &custom_sprays));
+        let center_sz = 64.0f32;
+        let mut center_btn = div()
+            .id(SharedString::from(format!("we-center-{cur_idx}")))
+            .absolute()
+            .left(px(half - center_sz * 0.5))
+            .top(px(half - center_sz * 0.5))
+            .w(px(center_sz))
+            .h(px(center_sz))
+            .rounded(px(999.0))
+            .cursor_pointer()
+            .bg(if center_sel {
+                rgba(0x007AFF44)
+            } else {
+                rgba(0x00000000)
+            })
+            .border_2()
+            .border_color(if center_sel {
+                rgb(0x38BDF8)
+            } else {
+                rgba(0xFFFFFF18)
+            })
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.wheel_selection = WheelSelection::Center;
+                cx.notify();
+            }));
+        if let Some(cp) = center_icon {
+            center_btn = center_btn.child(
+                img(cp)
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        center_btn = center_btn.child(
+            div()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xECE8E1))
+                .child("中心短按"),
+        );
+        wheel_canvas = wheel_canvas.child(center_btn);
+
+        let sel_desc = match sel {
+            WheelSelection::Slot(i) => {
+                let s = &w.slots[i];
+                let pos_name = slot_direction_name(i, n);
+                let act_name = slot_display_name(&s.action, s.label.as_deref());
+                format!("已选槽位：#{i_one} {pos_name} · {act_name}", i_one = i + 1)
+            }
+            WheelSelection::Center => {
+                let act_name = w
+                    .center_action
+                    .as_ref()
+                    .map(|a| slot_display_name(a, None))
+                    .unwrap_or_else(|| "无（未配置）".into());
+                format!("已选：中心短按 · {act_name}")
+            }
+        };
+
+        let left_pane = div()
+            .w(px(300.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.0))
+            .child(wheel_canvas)
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(p.tile_bg)
+                    .border_1()
+                    .border_color(p.card_border)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .flex()
+                    .justify_center()
+                    .child(sel_desc),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when_some(
+                        match sel {
+                            WheelSelection::Slot(i) => Some(i),
+                            WheelSelection::Center => None,
+                        },
+                        |el, s_idx| {
+                            el.child(self.mac_btn("we-rot-l", "↺ 前移", p).on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     if let Ok(mut g) = this.shared.lock() {
                                         if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
-                                            if wh.slots.len() < 12 {
-                                                wh.slots.push(WheelSlot {
-                                                    label: None,
-                                                    accent_color: None,
-                                                    action: SlotAction::Ping {
-                                                        ping_id: "generic".into(),
-                                                    },
-                                                });
+                                            let len = wh.slots.len();
+                                            if len > 1 && s_idx < len {
+                                                let prev = (s_idx + len - 1) % len;
+                                                wh.slots.swap(s_idx, prev);
+                                                this.wheel_selection = WheelSelection::Slot(prev);
                                                 g.apply_config_change();
                                             }
                                         }
                                     }
                                     cx.notify();
-                                })),
-                        ),
-                    ),
+                                }),
+                            ))
+                            .child(self.mac_btn("we-rot-r", "后移 ↻", p).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        if let Some(wh) = g.config.wheels.get_mut(cur_idx) {
+                                            let len = wh.slots.len();
+                                            if len > 1 && s_idx < len {
+                                                let next = (s_idx + 1) % len;
+                                                wh.slots.swap(s_idx, next);
+                                                this.wheel_selection = WheelSelection::Slot(next);
+                                                g.apply_config_change();
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        },
+                    )
+                    .child(self.mac_danger_btn("we-clear-sel", "置空", p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.assign_action_to_selected_wheel_target(
+                                SlotAction::Empty,
+                                false,
+                                cx,
+                            );
+                        }),
+                    )),
+            );
+
+        // === RIGHT PANE: Categorized Asset Pool Overview ===
+        let mut cat_bar = div()
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(p.seg_track)
+            .flex()
+            .flex_wrap()
+            .gap(px(2.0));
+        for &cat in PoolCategory::all() {
+            let active = cat == self.pool_category;
+            cat_bar = cat_bar.child(
+                div()
+                    .id(SharedString::from(format!("pool-cat-{:?}", cat)))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(if active { p.seg_active } else { rgba(0x00000000) })
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(p.text_primary)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pool_category = cat;
+                        cx.notify();
+                    }))
+                    .child(cat.label()),
             );
         }
 
-        body
+        let badge_for_action = |act: &SlotAction| -> Option<String> {
+            if let Some(pos) = w.slots.iter().position(|s| s.action == *act) {
+                return Some(slot_direction_name(pos, n).to_string());
+            }
+            if w.center_action.as_ref() == Some(act) {
+                return Some("中心".into());
+            }
+            None
+        };
+
+        let mut tile_grid = div().flex().flex_wrap().gap(px(8.0));
+
+        match self.pool_category {
+            PoolCategory::Pings => {
+                for ping in ALL_PINGS {
+                    let act = SlotAction::Ping {
+                        ping_id: ping.id.into(),
+                    };
+                    let badge = badge_for_action(&act);
+                    let icon = resolve_ping_texture(&assets_dir, ping.look(colorblind).icon);
+                    tile_grid = tile_grid.child(self.pool_tile(
+                        format!("pt-ping-{}", ping.id),
+                        ping.name_zh,
+                        Some(icon),
+                        badge,
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.assign_action_to_selected_wheel_target(act.clone(), true, cx);
+                        }),
+                    ));
+                }
+            }
+            PoolCategory::Sprays => {
+                for sp in BUILTIN_SPRAYS {
+                    let act = SlotAction::Spray {
+                        spray_id: sp.id.into(),
+                    };
+                    let badge = badge_for_action(&act);
+                    let icon = resolve_spray_image(&assets_dir, sp.id, &custom_sprays);
+                    tile_grid = tile_grid.child(self.pool_tile(
+                        format!("pt-sp-{}", sp.id),
+                        sp.name_zh,
+                        Some(icon),
+                        badge,
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.assign_action_to_selected_wheel_target(act.clone(), true, cx);
+                        }),
+                    ));
+                }
+                for (c_idx, sp) in custom_sprays.iter().enumerate() {
+                    let act = SlotAction::Spray {
+                        spray_id: sp.id.clone(),
+                    };
+                    let badge = badge_for_action(&act);
+                    let icon = resolve_spray_image(&assets_dir, &sp.id, &custom_sprays);
+                    let del_id = sp.id.clone();
+                    tile_grid = tile_grid.child(
+                        div()
+                            .relative()
+                            .child(self.pool_tile(
+                                format!("pt-csp-{c_idx}"),
+                                sp.name.clone(),
+                                Some(icon),
+                                badge,
+                                false,
+                                p,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.assign_action_to_selected_wheel_target(
+                                        act.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pt-csp-del-{c_idx}")))
+                                    .absolute()
+                                    .right(px(4.0))
+                                    .top(px(4.0))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgba(0xFF3B30DD))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Ok(mut g) = this.shared.lock() {
+                                            g.config
+                                                .custom_sprays
+                                                .retain(|item| item.id != del_id);
+                                            g.apply_config_change();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    );
+                }
+            }
+            PoolCategory::Emotes => {
+                for em in ALL_EMOTES {
+                    let act = SlotAction::Emote {
+                        emote_ref: em.slug.into(),
+                    };
+                    let badge = badge_for_action(&act);
+                    let icon = resolve_emote_image(&assets_dir, em.slug);
+                    tile_grid = tile_grid.child(self.pool_tile(
+                        format!("pt-em-{}", em.slug),
+                        em.name_zh,
+                        Some(icon),
+                        badge,
+                        true,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.assign_action_to_selected_wheel_target(act.clone(), true, cx);
+                        }),
+                    ));
+                }
+            }
+            PoolCategory::SubWheels => {
+                let cur_id = w.id.clone();
+                let mut count = 0usize;
+                for other in &wheels {
+                    if other.id == cur_id {
+                        continue;
+                    }
+                    count += 1;
+                    let act = SlotAction::SubWheel {
+                        wheel_id: other.id.clone(),
+                        open_mode: SubWheelOpenMode::default(),
+                    };
+                    let badge = badge_for_action(&act);
+                    let icon = resolve_ping_texture(&assets_dir, "generic_ping");
+                    tile_grid = tile_grid.child(self.pool_tile(
+                        format!("pt-sub-{}", other.id.0),
+                        format!("▸ {}", other.name),
+                        Some(icon),
+                        badge,
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.assign_action_to_selected_wheel_target(act.clone(), false, cx);
+                        }),
+                    ));
+                }
+                if count == 0 {
+                    tile_grid = tile_grid.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child("点击上方「+ 新建轮盘」后即可在此将其挂载为二级轮盘。"),
+                    );
+                }
+            }
+            PoolCategory::Commands => {
+                let cmds = [
+                    ("清空全部喷漆", WheelCommand::ClearAllSprays),
+                    ("静音切换", WheelCommand::ToggleMute),
+                    ("全局暂停切换", WheelCommand::ToggleEnabled),
+                ];
+                let icon = resolve_ping_texture(&assets_dir, "pingwheel_visionclearedrender");
+                for (c_idx, (name, cmd)) in cmds.into_iter().enumerate() {
+                    let act = SlotAction::Command { command: cmd };
+                    let badge = badge_for_action(&act);
+                    tile_grid = tile_grid.child(self.pool_tile(
+                        format!("pt-cmd-{c_idx}"),
+                        name,
+                        Some(icon.clone()),
+                        badge,
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.assign_action_to_selected_wheel_target(act.clone(), false, cx);
+                        }),
+                    ));
+                }
+            }
+            PoolCategory::Empty => {
+                tile_grid = tile_grid.child(self.pool_tile(
+                    "pt-empty",
+                    "置为空槽位",
+                    None,
+                    None,
+                    false,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.assign_action_to_selected_wheel_target(SlotAction::Empty, false, cx);
+                    }),
+                ));
+            }
+        }
+
+        let right_pane = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(cat_bar)
+                    .when(self.pool_category == PoolCategory::Sprays, |el| {
+                        el.child(
+                            self.mac_primary_btn("pool-import-img", "+ 导入图片…", p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(path) = pick_image_file_dialog() {
+                                        if let Ok(mut g) = this.shared.lock() {
+                                            let stem = path
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("自定义喷漆")
+                                                .to_string();
+                                            let id = format!(
+                                                "custom_{}",
+                                                g.config.custom_sprays.len() + 1
+                                            );
+                                            g.config.custom_sprays.push(CustomSprayItem {
+                                                id: id.clone(),
+                                                name: stem,
+                                                file_path: path.to_string_lossy().to_string(),
+                                                sound: None,
+                                            });
+                                            g.apply_config_change();
+                                            g.spawn_preview_spray(&id);
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child("点击下方任意素材，立即替换左侧已选槽位并在桌面实时预览"),
+            )
+            .child(
+                div()
+                    .id("wheel-asset-pool-scroll")
+                    .w_full()
+                    .h(px(320.0))
+                    .overflow_y_scroll()
+                    .pr(px(4.0))
+                    .child(tile_grid),
+            );
+
+        root = root.child(
+            self.mac_card(p).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(18.0))
+                    .child(left_pane)
+                    .child(div().w(px(1.0)).h(px(370.0)).bg(p.divider))
+                    .child(right_pane),
+            ),
+        );
+
+        root
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn pool_tile<F>(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        icon: Option<std::path::PathBuf>,
+        equipped_badge: Option<String>,
+        round_icon: bool,
+        p: MacPalette,
+        on_click: F,
+    ) -> impl IntoElement
+    where
+        F: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+    {
+        let equipped = equipped_badge.is_some();
+        let mut tile = div()
+            .id(id.into())
+            .relative()
+            .w(px(86.0))
+            .px(px(6.0))
+            .py(px(8.0))
+            .rounded(px(9.0))
+            .cursor_pointer()
+            .bg(p.tile_bg)
+            .border_1()
+            .border_color(if equipped { p.accent } else { p.card_border })
+            .hover(move |s| s.bg(p.tile_hover))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.0))
+            .on_click(on_click);
+
+        if let Some(b) = equipped_badge {
+            tile = tile.child(
+                div()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(4.0))
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(p.accent)
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(b),
+            );
+        }
+
+        if let Some(path) = icon {
+            let mut img_box = div()
+                .w(px(42.0))
+                .h(px(42.0))
+                .flex()
+                .items_center()
+                .justify_center();
+            if round_icon {
+                img_box = img_box
+                    .rounded(px(999.0))
+                    .overflow_hidden()
+                    .child(img(path).size_full().object_fit(ObjectFit::Cover));
+            } else {
+                img_box = img_box.child(img(path).size_full().object_fit(ObjectFit::Contain));
+            }
+            tile = tile.child(img_box);
+        } else {
+            tile = tile.child(
+                div()
+                    .w(px(42.0))
+                    .h(px(42.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.divider)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child("空"),
+            );
+        }
+
+        tile.child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_primary)
+                .flex()
+                .justify_center()
+                .child(label.into()),
+        )
+    }
+
+    /// Clean, overflow-free VALORANT Spray settings (redundant Spray Gallery removed!).
     fn render_sprays(
         &self,
         cx: &mut Context<Self>,
@@ -1675,6 +2709,7 @@ impl SettingsView {
         let size_px = sp.size_px.round() as i32;
         let opacity_pct = (sp.opacity * 100.0).round() as i32;
         let sound_on = sp.play_sound;
+        let mist_color = sp.mist_color;
         let active_count = st.sprays.len();
 
         let lifetime_presets: &[(Option<f32>, &'static str)] = &[
@@ -1684,11 +2719,12 @@ impl SettingsView {
             (Some(60.0), "60 秒"),
         ];
         let mut life_seg = div()
+            .flex_shrink_0()
             .p(px(3.0))
             .rounded(px(8.0))
             .bg(p.seg_track)
             .flex()
-            .gap(px(3.0));
+            .gap(px(2.0));
         for &(val, lbl) in lifetime_presets {
             let active = match (lifetime, val) {
                 (None, None) => true,
@@ -1698,7 +2734,7 @@ impl SettingsView {
             life_seg = life_seg.child(
                 div()
                     .id(SharedString::from(format!("sp-life-{lbl}")))
-                    .px(px(10.0))
+                    .px(px(9.0))
                     .py(px(4.0))
                     .rounded(px(6.0))
                     .cursor_pointer()
@@ -1717,102 +2753,75 @@ impl SettingsView {
             );
         }
 
-        let mut gallery = div().flex().flex_wrap().gap(px(10.0));
-        for item in BUILTIN_SPRAYS {
-            let id = item.id.to_string();
-            let path = resolve_spray_image(&st.assets_dir, item.id, &st.config.custom_sprays);
-            gallery = gallery.child(
+        // VALORANT aerosol mist burst color presets
+        let mist_presets: &[(Option<u32>, &'static str, Option<u32>)] = &[
+            (None, "自动", Some(0x17E5B4)),
+            (Some(0xFF4655), "瓦红", Some(0xFF4655)),
+            (Some(0x17E5B4), "源能青", Some(0x17E5B4)),
+            (Some(0xFACC15), "霓虹黄", Some(0xFACC15)),
+            (Some(0xA855F7), "紫电", Some(0xA855F7)),
+            (Some(0xECE8E1), "战术白", Some(0xECE8E1)),
+            (Some(0), "关闭", None),
+        ];
+        let mut mist_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (m_idx, &(val, lbl, swatch)) in mist_presets.iter().enumerate() {
+            let active = mist_color == val;
+            let mut chip = div()
+                .id(SharedString::from(format!("sp-mist-{m_idx}")))
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .bg(if active { p.accent } else { p.btn_bg })
+                .border_1()
+                .border_color(if active { p.accent } else { p.btn_border })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Ok(mut g) = this.shared.lock() {
+                        g.config.spray.mist_color = val;
+                        g.apply_config_change();
+                    }
+                    cx.notify();
+                }));
+            if let Some(hex) = swatch {
+                chip = chip.child(
+                    div()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(hex))
+                        .border_1()
+                        .border_color(rgba(0x00000030)),
+                );
+            }
+            chip = chip.child(
                 div()
-                    .id(SharedString::from(format!("sp-bi-{}", item.id)))
-                    .w(px(104.0))
-                    .p(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(p.tile_bg)
-                    .border_1()
-                    .border_color(p.card_border)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.tile_hover))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Ok(mut g) = this.shared.lock() {
-                            g.spawn_preview_spray(&id);
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        img(path)
-                            .w(px(56.0))
-                            .h(px(56.0))
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child(item.name_zh),
-                    ),
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active { rgb(0xFFFFFF) } else { p.btn_text })
+                    .child(lbl),
             );
-        }
-
-        for (c_idx, item) in st.config.custom_sprays.iter().enumerate() {
-            let id = item.id.clone();
-            let path = resolve_spray_image(&st.assets_dir, &item.id, &st.config.custom_sprays);
-            gallery = gallery.child(
-                div()
-                    .id(SharedString::from(format!("sp-cu-{c_idx}")))
-                    .w(px(104.0))
-                    .p(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(p.tile_bg)
-                    .border_1()
-                    .border_color(p.accent)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.tile_hover))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Ok(mut g) = this.shared.lock() {
-                            g.spawn_preview_spray(&id);
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        img(path)
-                            .w(px(56.0))
-                            .h(px(56.0))
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child(item.name.clone()),
-                    ),
-            );
+            mist_row = mist_row.child(chip);
         }
 
         div()
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(self.mac_section_title("喷漆规则（CS2 / Valorant 风格桌面残留贴图）", p))
+            .child(self.mac_section_title("残留队列与清理", p))
             .child(
                 self.mac_card(p)
                     .child(
                         self.mac_row(
                             format!("同时残留上限（当前 {active_count} 张）"),
-                            Some("超出上限按 FIFO 自动淘汰最早一张；Alt + 中键单点擦除，Ctrl + Alt + Backspace 全清"),
+                            Some("超出按 FIFO 自动淘汰最早一张；Alt + 中键单点擦除，Ctrl + Alt + Backspace 全清"),
                             p,
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
@@ -1840,29 +2849,29 @@ impl SettingsView {
                                     }),
                                 ))
                                 .child(
-                                    self.mac_danger_btn("sp-clear-all", "清空全部", p)
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    self.mac_danger_btn("sp-clear-all", "清空", p).on_click(
+                                        cx.listener(|this, _, _, cx| {
                                             if let Ok(mut g) = this.shared.lock() {
                                                 g.sprays.clear_all();
                                                 g.last_event = "已清空屏幕所有喷漆".into();
                                             }
                                             cx.notify();
-                                        })),
+                                        }),
+                                    ),
                                 ),
                         ),
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row(
-                            "喷漆停留时间",
-                            Some("选择常驻桌面（直到顶掉或手动清除）或定时自动淡出"),
-                            p,
-                        )
-                        .child(life_seg),
-                    )
-                    .child(self.mac_divider(p))
+                        self.mac_row("停留时间", Some("常驻桌面或定时淡出"), p)
+                            .child(life_seg),
+                    ),
+            )
+            .child(self.mac_section_title("VALORANT 视觉与喷罐音效", p))
+            .child(
+                self.mac_card(p)
                     .child(
-                        self.mac_row("喷漆尺寸", Some("控制新喷漆在屏幕上的默认直径"), p)
+                        self.mac_row("喷漆尺寸", Some("控制喷漆贴图在屏幕上的直径"), p)
                             .child(self.mac_meter_stepper(
                                 "sp-sz-dec",
                                 "sp-sz-inc",
@@ -1889,85 +2898,91 @@ impl SettingsView {
                     )
                     .child(self.mac_divider(p))
                     .child(
-                        self.mac_row("喷漆不透明度与音效", Some("调节贴图透明度及落画提示音"), p)
+                        self.mac_row("喷漆不透明度", Some("调节贴图叠加透明度"), p)
+                            .child(self.mac_meter_stepper(
+                                "sp-op-dec",
+                                "sp-op-inc",
+                                format!("{opacity_pct}%"),
+                                (opacity_pct as f32 - 20.0) / 80.0,
+                                p,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.spray.opacity =
+                                            (g.config.spray.opacity - 0.1).clamp(0.2, 1.0);
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                }),
+                                cx.listener(|this, _, _, cx| {
+                                    if let Ok(mut g) = this.shared.lock() {
+                                        g.config.spray.opacity =
+                                            (g.config.spray.opacity + 0.1).clamp(0.2, 1.0);
+                                        g.apply_config_change();
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        self.mac_row("喷罐加压音效", Some("喷涂时播放喷漆罐「呲——」气雾音效"), p)
+                            .child(
+                                Switch::new("sp-sound")
+                                    .checked(sound_on)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        if let Ok(mut g) = this.shared.lock() {
+                                            g.config.spray.play_sound = *checked;
+                                            g.apply_config_change();
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(self.mac_divider(p))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
-                                    .gap(px(14.0))
-                                    .child(self.mac_meter_stepper(
-                                        "sp-op-dec",
-                                        "sp-op-inc",
-                                        format!("{opacity_pct}%"),
-                                        (opacity_pct as f32 - 20.0) / 80.0,
-                                        p,
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Ok(mut g) = this.shared.lock() {
-                                                g.config.spray.opacity =
-                                                    (g.config.spray.opacity - 0.1).clamp(0.2, 1.0);
-                                                g.apply_config_change();
-                                            }
-                                            cx.notify();
-                                        }),
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Ok(mut g) = this.shared.lock() {
-                                                g.config.spray.opacity =
-                                                    (g.config.spray.opacity + 0.1).clamp(0.2, 1.0);
-                                                g.apply_config_change();
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ))
+                                    .justify_between()
                                     .child(
-                                        Switch::new("sp-sound")
-                                            .checked(sound_on)
-                                            .label("音效")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_primary)
+                                                    .child("气溶胶喷雾爆散颜色"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_secondary)
+                                                    .child("落画瞬间的瓦罗兰特彩雾与颜料飞溅配色；前往「轮盘与二级菜单」可浏览并替换全部 16 款原版喷漆"),
+                                            ),
+                                    )
+                                    .child(
+                                        self.mac_primary_btn("sp-test-mist", "试喷测试", p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Ok(mut g) = this.shared.lock() {
-                                                    g.config.spray.play_sound = *checked;
-                                                    g.apply_config_change();
+                                                    g.spawn_preview_spray("val_clutch");
                                                 }
                                                 cx.notify();
                                             })),
                                     ),
-                            ),
+                            )
+                            .child(mist_row),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(self.mac_section_title("喷漆素材库（点击缩略图可直接在桌面试喷）", p))
-                    .child(
-                        self.mac_primary_btn("sp-import", "+ 导入自定义图片…", p)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(path) = pick_image_file_dialog() {
-                                    if let Ok(mut g) = this.shared.lock() {
-                                        let stem = path
-                                            .file_stem()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("自定义喷漆")
-                                            .to_string();
-                                        let id = format!(
-                                            "custom_{}",
-                                            g.config.custom_sprays.len() + 1
-                                        );
-                                        g.config.custom_sprays.push(CustomSprayItem {
-                                            id: id.clone(),
-                                            name: stem,
-                                            file_path: path.to_string_lossy().to_string(),
-                                            sound: None,
-                                        });
-                                        g.apply_config_change();
-                                        g.spawn_preview_spray(&id);
-                                    }
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            )
-            .child(self.mac_card(p).child(gallery))
     }
 
     fn render_exceptions(
@@ -2049,6 +3064,7 @@ impl SettingsView {
             .child(self.mac_card(p).child(active_chips))
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2064,214 +3080,104 @@ impl SettingsView {
     }
 }
 
-fn cycle_mouse_button(t: &TriggerMode) -> TriggerMode {
-    let next = |b: MouseButton| match b {
-        MouseButton::Left => MouseButton::Right,
-        MouseButton::Right => MouseButton::Middle,
-        MouseButton::Middle => MouseButton::X1,
-        MouseButton::X1 => MouseButton::X2,
-        MouseButton::X2 => MouseButton::Left,
-    };
-    match t.clone() {
-        TriggerMode::KeyDrag { chord, button } => TriggerMode::KeyDrag {
-            chord,
-            button: next(button),
-        },
-        TriggerMode::MouseDrag { button } => TriggerMode::MouseDrag {
-            button: next(button),
-        },
-        TriggerMode::KeyClick { chord, button } => TriggerMode::KeyClick {
-            chord,
-            button: next(button),
-        },
-        TriggerMode::KeyToggle {
-            chord,
-            confirm_button,
-        } => TriggerMode::KeyToggle {
-            chord,
-            confirm_button: next(confirm_button),
-        },
-        other => other,
-    }
-}
-
-fn cycle_modifier(t: &TriggerMode) -> TriggerMode {
-    let presets = [
-        KeyChord::mods_only(ModifierSpec::alt()),
-        KeyChord::mods_only(ModifierSpec {
-            alt: ModifierSide::Left,
-            ..ModifierSpec::none()
-        }),
-        KeyChord::mods_only(ModifierSpec {
-            alt: ModifierSide::Right,
-            ..ModifierSpec::none()
-        }),
-        KeyChord::mods_only(ModifierSpec::win()),
-        KeyChord::mods_only(ModifierSpec {
-            win: ModifierSide::Left,
-            ..ModifierSpec::none()
-        }),
-        KeyChord::mods_only(ModifierSpec {
-            win: ModifierSide::Right,
-            ..ModifierSpec::none()
-        }),
-        KeyChord::mods_only(ModifierSpec::ctrl()),
-        KeyChord::mods_only(ModifierSpec {
-            shift: ModifierSide::Any,
-            ..ModifierSpec::none()
-        }),
-        KeyChord::key_only(vk::CAPITAL),
-        KeyChord::key_only(0x47), // G
-    ];
-    let next_chord = |cur: KeyChord| {
-        let pos = presets.iter().position(|c| *c == cur);
-        presets[(pos.map(|i| i + 1).unwrap_or(0)) % presets.len()]
-    };
-    match t.clone() {
-        TriggerMode::KeyDrag { chord, button } => TriggerMode::KeyDrag {
-            chord: next_chord(chord),
-            button,
-        },
-        TriggerMode::KeyClick { chord, button } => TriggerMode::KeyClick {
-            chord: next_chord(chord),
-            button,
-        },
-        TriggerMode::KeyHold { chord } => TriggerMode::KeyHold {
-            chord: next_chord(chord),
-        },
-        TriggerMode::KeyToggle {
-            chord,
-            confirm_button,
-        } => TriggerMode::KeyToggle {
-            chord: next_chord(chord),
-            confirm_button,
-        },
-        TriggerMode::InstantHotkey { mut chord } => {
-            let k = chord.key.unwrap_or(0x50);
-            chord.mods = next_chord(KeyChord::mods_only(chord.mods)).mods;
-            chord.key = Some(k);
-            TriggerMode::InstantHotkey { chord }
+fn slot_direction_name(idx: usize, total: usize) -> &'static str {
+    if total == 8 {
+        match idx {
+            0 => "上",
+            1 => "右上",
+            2 => "右",
+            3 => "右下",
+            4 => "下",
+            5 => "左下",
+            6 => "左",
+            7 => "左上",
+            _ => "槽位",
         }
-        TriggerMode::MouseDrag { button } => TriggerMode::KeyDrag {
-            chord: presets[0],
-            button,
-        },
-    }
-}
-
-fn cycle_mode(t: &TriggerMode) -> TriggerMode {
-    match t.clone() {
-        TriggerMode::KeyDrag { button, .. } => TriggerMode::MouseDrag { button },
-        TriggerMode::MouseDrag { .. } => TriggerMode::KeyHold {
-            chord: KeyChord::key_only(vk::CAPITAL),
-        },
-        TriggerMode::KeyHold { chord } => TriggerMode::KeyToggle {
-            chord,
-            confirm_button: MouseButton::Left,
-        },
-        TriggerMode::KeyToggle { .. } => TriggerMode::KeyClick {
-            chord: KeyChord::mods_only(ModifierSpec::alt()),
-            button: MouseButton::Middle,
-        },
-        TriggerMode::KeyClick { chord, button } => TriggerMode::KeyDrag { chord, button },
-        TriggerMode::InstantHotkey { chord } => TriggerMode::InstantHotkey { chord },
-    }
-}
-
-fn cycle_slot_kind(cur: &SlotAction, self_wheel: &WheelId, all_wheels: &[WheelId]) -> SlotAction {
-    let other_wheel = all_wheels.iter().find(|w| *w != self_wheel).cloned();
-    match cur {
-        SlotAction::Ping { .. } => SlotAction::Emote {
-            emote_ref: ALL_EMOTES[0].slug.into(),
-        },
-        SlotAction::Emote { .. } => SlotAction::Spray {
-            spray_id: BUILTIN_SPRAYS[0].id.into(),
-        },
-        SlotAction::Spray { .. } => {
-            if let Some(target) = other_wheel {
-                SlotAction::SubWheel {
-                    wheel_id: target,
-                    open_mode: SubWheelOpenMode::default(),
-                }
-            } else {
-                SlotAction::Command {
-                    command: WheelCommand::ClearAllSprays,
-                }
-            }
+    } else if total == 4 {
+        match idx {
+            0 => "上",
+            1 => "右",
+            2 => "下",
+            3 => "左",
+            _ => "槽位",
         }
-        SlotAction::SubWheel { .. } => SlotAction::Command {
-            command: WheelCommand::ClearAllSprays,
-        },
-        SlotAction::Command { .. } => SlotAction::Empty,
-        SlotAction::Empty => SlotAction::Ping {
-            ping_id: ALL_PINGS[0].id.into(),
-        },
+    } else if total == 6 {
+        match idx {
+            0 => "上",
+            1 => "右上",
+            2 => "右下",
+            3 => "下",
+            4 => "左下",
+            5 => "左上",
+            _ => "槽位",
+        }
+    } else {
+        match idx {
+            0 => "12点",
+            1 => "1点",
+            2 => "2点",
+            3 => "3点",
+            4 => "4点",
+            5 => "5点",
+            6 => "6点",
+            7 => "7点",
+            8 => "8点",
+            9 => "9点",
+            10 => "10点",
+            11 => "11点",
+            _ => "槽位",
+        }
     }
 }
 
-fn cycle_slot_item(
-    cur: &SlotAction,
-    self_wheel: &WheelId,
-    all_wheels: &[WheelId],
-    custom_sprays: &[CustomSprayItem],
-) -> SlotAction {
-    match cur {
-        SlotAction::Ping { ping_id } => {
-            let pos = ALL_PINGS.iter().position(|p| p.id == ping_id).unwrap_or(0);
-            let next = &ALL_PINGS[(pos + 1) % ALL_PINGS.len()];
-            SlotAction::Ping {
-                ping_id: next.id.into(),
-            }
-        }
-        SlotAction::Emote { emote_ref } => {
-            let pos = ALL_EMOTES
+fn trigger_mode_label(t: &TriggerMode) -> &'static str {
+    match t {
+        TriggerMode::KeyDrag { .. } => "按键 + 鼠标拖拽",
+        TriggerMode::MouseDrag { .. } => "纯鼠标拖拽",
+        TriggerMode::KeyClick { .. } => "按键 + 鼠标点击",
+        TriggerMode::KeyHold { .. } => "按住按键呼出",
+        TriggerMode::KeyToggle { .. } => "点按切换呼出",
+        TriggerMode::InstantHotkey { .. } => "瞬间热键触发",
+    }
+}
+
+fn format_binding_target(t: &BindingTarget, wheels: &[(WheelId, String)]) -> String {
+    match t {
+        BindingTarget::OpenWheel { wheel_id } => {
+            let name = wheels
                 .iter()
-                .position(|e| e.slug == emote_ref)
-                .unwrap_or(0);
-            let next = &ALL_EMOTES[(pos + 1) % ALL_EMOTES.len()];
-            SlotAction::Emote {
-                emote_ref: next.slug.into(),
-            }
+                .find(|(id, _)| id == wheel_id)
+                .map(|(_, n)| n.as_str())
+                .unwrap_or(&wheel_id.0);
+            format!("打开轮盘：{name}")
         }
-        SlotAction::Spray { spray_id } => {
-            let mut all_ids: Vec<String> =
-                BUILTIN_SPRAYS.iter().map(|s| s.id.to_string()).collect();
-            all_ids.extend(custom_sprays.iter().map(|c| c.id.clone()));
-            let pos = all_ids.iter().position(|id| id == spray_id).unwrap_or(0);
-            SlotAction::Spray {
-                spray_id: all_ids[(pos + 1) % all_ids.len()].clone(),
-            }
+        BindingTarget::QuickAction { action } => {
+            format!("动作：{}", slot_display_name(action, None))
         }
-        SlotAction::SubWheel {
-            wheel_id,
-            open_mode,
-        } => {
-            let candidates: Vec<&WheelId> =
-                all_wheels.iter().filter(|w| *w != self_wheel).collect();
-            if candidates.is_empty() {
-                cur.clone()
-            } else {
-                let pos = candidates
-                    .iter()
-                    .position(|w| *w == wheel_id)
-                    .unwrap_or(0);
-                SlotAction::SubWheel {
-                    wheel_id: candidates[(pos + 1) % candidates.len()].clone(),
-                    open_mode: *open_mode,
-                }
-            }
-        }
-        SlotAction::Command { command } => {
-            let next = match command {
-                WheelCommand::ClearAllSprays => WheelCommand::ToggleMute,
-                WheelCommand::ToggleMute => WheelCommand::ToggleEnabled,
-                WheelCommand::ToggleEnabled => WheelCommand::ClearAllSprays,
-            };
-            SlotAction::Command { command: next }
-        }
-        SlotAction::Empty => SlotAction::Ping {
-            ping_id: ALL_PINGS[0].id.into(),
-        },
+        BindingTarget::ToggleEnabled => "全局启用 / 暂停".into(),
+        BindingTarget::ClearAllSprays => "一键清空屏幕所有喷漆".into(),
+        BindingTarget::EraseSprayAtCursor => "擦除光标处顶层喷漆".into(),
+    }
+}
+
+fn extract_chord(t: &TriggerMode) -> Option<KeyChord> {
+    match t {
+        TriggerMode::KeyDrag { chord, .. }
+        | TriggerMode::KeyClick { chord, .. }
+        | TriggerMode::KeyHold { chord }
+        | TriggerMode::KeyToggle { chord, .. }
+        | TriggerMode::InstantHotkey { chord } => Some(*chord),
+        TriggerMode::MouseDrag { .. } => None,
+    }
+}
+
+fn extract_button(t: &TriggerMode) -> Option<MouseButton> {
+    match t {
+        TriggerMode::KeyDrag { button, .. }
+        | TriggerMode::MouseDrag { button }
+        | TriggerMode::KeyClick { button, .. } => Some(*button),
+        TriggerMode::KeyToggle { confirm_button, .. } => Some(*confirm_button),
+        TriggerMode::KeyHold { .. } | TriggerMode::InstantHotkey { .. } => None,
     }
 }
 
@@ -2287,7 +3193,6 @@ impl Render for SettingsView {
             )
         };
 
-        // Keep gpui-component global Theme in sync with our macOS Light/Dark palette
         if self.synced_theme != Some(theme_mode) {
             let gpui_mode = match theme_mode {
                 UiThemeMode::Light => ThemeMode::Light,
@@ -2299,15 +3204,30 @@ impl Render for SettingsView {
 
         let p = MacPalette::from_mode(theme_mode);
 
-        let guard = self.shared.lock().unwrap();
+        // Snapshot AppState before rendering Wheels (which mutably borrows `self.wheel_preview_gfx`)
         let content: gpui_kit::AnyElement = match self.active_tab {
-            SettingsTab::General => self.render_general(cx, &guard, p).into_any_element(),
-            SettingsTab::Bindings => self.render_bindings(cx, &guard, p).into_any_element(),
-            SettingsTab::Wheels => self.render_wheels(cx, &guard, p).into_any_element(),
-            SettingsTab::Sprays => self.render_sprays(cx, &guard, p).into_any_element(),
-            SettingsTab::Exceptions => self.render_exceptions(cx, &guard, p).into_any_element(),
+            SettingsTab::General => {
+                let guard = self.shared.lock().unwrap();
+                self.render_general(cx, &guard, p).into_any_element()
+            }
+            SettingsTab::Bindings => {
+                let guard = self.shared.lock().unwrap();
+                self.render_bindings(cx, &guard, p).into_any_element()
+            }
+            SettingsTab::Wheels => {
+                let snap = self.shared.clone();
+                let guard = snap.lock().unwrap();
+                self.render_wheels(cx, &guard, p).into_any_element()
+            }
+            SettingsTab::Sprays => {
+                let guard = self.shared.lock().unwrap();
+                self.render_sprays(cx, &guard, p).into_any_element()
+            }
+            SettingsTab::Exceptions => {
+                let guard = self.shared.lock().unwrap();
+                self.render_exceptions(cx, &guard, p).into_any_element()
+            }
         };
-        drop(guard);
 
         let title_bar = TitleBar::new()
             .bg(if p.is_dark {
@@ -2349,22 +3269,30 @@ impl Render for SettingsView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.render_sidebar(cx, enabled, spray_count, theme_mode, &assets_dir, p))
+                    .child(self.render_sidebar(
+                        cx,
+                        enabled,
+                        spray_count,
+                        theme_mode,
+                        &assets_dir,
+                        p,
+                    ))
                     .child(
                         div()
                             .id("settings-scroll-body")
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .overflow_y_scroll()
-                            .px(px(26.0))
-                            .py(px(20.0))
+                            .px(px(24.0))
+                            .py(px(18.0))
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_col()
                                     .gap(px(16.0))
                                     .child(
-                                        // Clean macOS page header
                                         div()
                                             .flex()
                                             .flex_col()

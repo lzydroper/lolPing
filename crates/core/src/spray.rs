@@ -18,6 +18,12 @@ pub struct SpraySettings {
     pub opacity: f32,
     #[serde(default = "default_true")]
     pub play_sound: bool,
+    /// Aerosol mist burst color on spray deploy:
+    /// - `None`: auto-match each VALORANT spray's signature accent color
+    /// - `Some(0)`: disable mist burst
+    /// - `Some(0xRRGGBB)`: fixed custom VALORANT mist color (e.g. `0xFF4655` Valorant Red)
+    #[serde(default)]
+    pub mist_color: Option<u32>,
 }
 
 fn default_max_sprays() -> usize {
@@ -41,6 +47,7 @@ impl Default for SpraySettings {
             size_px: default_spray_size(),
             opacity: default_spray_opacity(),
             play_sound: true,
+            mist_color: None,
         }
     }
 }

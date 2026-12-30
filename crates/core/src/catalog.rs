@@ -306,54 +306,147 @@ pub fn emote_by_slug(slug: &str) -> Option<&'static EmoteDef> {
     ALL_EMOTES.iter().find(|e| e.slug == slug)
 }
 
+pub const SPRAY_SOUND: &str = "spray_hiss";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinSprayDef {
     pub id: &'static str,
     pub name_zh: &'static str,
-    /// Relative path inside `assets/` (e.g. `"textures/png_enemymissing_128x128.png"` or `"emotes/facepalm.png"`).
+    /// Relative path inside `assets/` (e.g. `"sprays/val_revive_jett.png"`).
     pub asset_rel: &'static str,
     pub sound: &'static str,
+    /// Signature VALORANT aerosol mist / accent color (0xRRGGBB).
+    pub color: u32,
 }
 
 pub const BUILTIN_SPRAYS: &[BuiltinSprayDef] = &[
     BuiltinSprayDef {
-        id: "default_missing",
-        name_zh: "问号喷漆",
-        asset_rel: "textures/png_enemymissing_128x128.png",
-        sound: "MIA",
+        id: "val_revive_jett",
+        name_zh: "复活我，捷风！",
+        asset_rel: "sprays/val_revive_jett.png",
+        sound: SPRAY_SOUND,
+        color: 0x38BDF8,
     },
     BuiltinSprayDef {
-        id: "spray_facepalm",
-        name_zh: "捂脸喷漆",
-        asset_rel: "emotes/facepalm.png",
-        sound: "SRP_9",
+        id: "val_clutch",
+        name_zh: "拿下！",
+        asset_rel: "sprays/val_clutch.png",
+        sound: SPRAY_SOUND,
+        color: 0xFF4655,
     },
     BuiltinSprayDef {
-        id: "spray_unworthy_cn",
-        name_zh: "弱爆喷漆",
-        asset_rel: "emotes/unworthy_cn.png",
-        sound: "SRP_9",
+        id: "val_nice_try",
+        name_zh: "打得不错",
+        asset_rel: "sprays/val_nice_try.png",
+        sound: SPRAY_SOUND,
+        color: 0x17E5B4,
     },
     BuiltinSprayDef {
-        id: "spray_gg_heart",
-        name_zh: "GG 爱心喷漆",
-        asset_rel: "emotes/gg_heart.png",
-        sound: "SRP_9",
+        id: "val_laugh_cry",
+        name_zh: "笑哭了",
+        asset_rel: "sprays/val_laugh_cry.png",
+        sound: SPRAY_SOUND,
+        color: 0xFACC15,
     },
     BuiltinSprayDef {
-        id: "spray_bee_happy",
-        name_zh: "小蜜蜂喷漆",
-        asset_rel: "emotes/bee_happy.png",
-        sound: "SRP_9",
+        id: "val_tears_like",
+        name_zh: "含泪点赞",
+        asset_rel: "sprays/val_tears_like.png",
+        sound: SPRAY_SOUND,
+        color: 0x60A5FA,
     },
     BuiltinSprayDef {
-        id: "spray_bait",
-        name_zh: "诱饵钩子喷漆",
-        asset_rel: "textures/pingwheel_baitrender.png",
-        sound: "SRP_11",
+        id: "val_rich",
+        name_zh: "有钱爆了",
+        asset_rel: "sprays/val_rich.png",
+        sound: SPRAY_SOUND,
+        color: 0x10B981,
+    },
+    BuiltinSprayDef {
+        id: "val_kick_weak",
+        name_zh: "不强就踢",
+        asset_rel: "sprays/val_kick_weak.png",
+        sound: SPRAY_SOUND,
+        color: 0xFF4655,
+    },
+    BuiltinSprayDef {
+        id: "val_error_chicken",
+        name_zh: "报错鸡",
+        asset_rel: "sprays/val_error_chicken.png",
+        sound: SPRAY_SOUND,
+        color: 0xF59E0B,
+    },
+    BuiltinSprayDef {
+        id: "val_hang_in_cat",
+        name_zh: "坚持住！小猫",
+        asset_rel: "sprays/val_hang_in_cat.png",
+        sound: SPRAY_SOUND,
+        color: 0xFB7185,
+    },
+    BuiltinSprayDef {
+        id: "val_sova_snack",
+        name_zh: "是猎枭不是夜宵",
+        asset_rel: "sprays/val_sova_snack.png",
+        sound: SPRAY_SOUND,
+        color: 0x38BDF8,
+    },
+    BuiltinSprayDef {
+        id: "val_walk_dont_run",
+        name_zh: "用走的，不要跑",
+        asset_rel: "sprays/val_walk_dont_run.png",
+        sound: SPRAY_SOUND,
+        color: 0xFF4655,
+    },
+    BuiltinSprayDef {
+        id: "val_valorant_logo",
+        name_zh: "无畏契约",
+        asset_rel: "sprays/val_valorant_logo.png",
+        sound: SPRAY_SOUND,
+        color: 0xFF4655,
+    },
+    BuiltinSprayDef {
+        id: "val_wingman_dance",
+        name_zh: "皮蛋萌舞",
+        asset_rel: "sprays/val_wingman_dance.png",
+        sound: SPRAY_SOUND,
+        color: 0xA855F7,
+    },
+    BuiltinSprayDef {
+        id: "val_good_boy",
+        name_zh: "乖狗狗",
+        asset_rel: "sprays/val_good_boy.png",
+        sound: SPRAY_SOUND,
+        color: 0x17E5B4,
+    },
+    BuiltinSprayDef {
+        id: "val_cool_explosion",
+        name_zh: "勿看爆炸",
+        asset_rel: "sprays/val_cool_explosion.png",
+        sound: SPRAY_SOUND,
+        color: 0xF97316,
+    },
+    BuiltinSprayDef {
+        id: "val_box_cat",
+        name_zh: "纸箱小猫",
+        asset_rel: "sprays/val_box_cat.png",
+        sound: SPRAY_SOUND,
+        color: 0xFBBF24,
     },
 ];
 
 pub fn builtin_spray_by_id(id: &str) -> Option<&'static BuiltinSprayDef> {
-    BUILTIN_SPRAYS.iter().find(|s| s.id == id)
+    if let Some(found) = BUILTIN_SPRAYS.iter().find(|s| s.id == id) {
+        return Some(found);
+    }
+    // Seamless upgrade mapping from earlier placeholder spray IDs
+    let mapped = match id {
+        "default_missing" => "val_revive_jett",
+        "spray_facepalm" => "val_laugh_cry",
+        "spray_unworthy_cn" => "val_kick_weak",
+        "spray_gg_heart" => "val_clutch",
+        "spray_bee_happy" => "val_wingman_dance",
+        "spray_bait" => "val_good_boy",
+        _ => return None,
+    };
+    BUILTIN_SPRAYS.iter().find(|s| s.id == mapped)
 }

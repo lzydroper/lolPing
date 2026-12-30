@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use lolping_audio::SoundBank;
 use lolping_core::catalog::{
-    builtin_spray_by_id, emote_by_slug, ping_by_id, FALLBACK_TEXTURE, TICK_SOUND,
+    builtin_spray_by_id, emote_by_slug, ping_by_id, FALLBACK_TEXTURE, SPRAY_SOUND, TICK_SOUND,
 };
 use lolping_core::config::{AppConfig, CustomSprayItem};
 use lolping_core::input_sm::{InputConfig, SmAction};
@@ -15,7 +15,7 @@ use lolping_win_hook::{raise_overlay_topmost, DisplayInfo, HookHandle, HookLaten
 
 pub const MAX_ACTIVE_PINGS: usize = 60;
 pub const MAX_ACTIVE_EMOTES: usize = 12;
-pub const SPRAY_POP_ANIM_MS: u64 = 260;
+pub const SPRAY_POP_ANIM_MS: u64 = 320;
 
 #[derive(Debug, Clone)]
 pub struct ActivePing {
@@ -97,6 +97,10 @@ pub fn resolve_spray_image(
         if p.exists() {
             return p;
         }
+    }
+    let fallback = assets_dir.join("sprays").join("val_revive_jett.png");
+    if fallback.exists() {
+        return fallback;
     }
     resolve_ping_texture(assets_dir, "png_enemymissing_128x128")
 }
@@ -488,6 +492,30 @@ impl AppState {
         );
     }
 
+    pub fn spawn_preview_action(&mut self, action: &SlotAction) {
+        let disp = self
+            .displays
+            .iter()
+            .find(|d| d.primary)
+            .cloned()
+            .unwrap_or_else(|| self.displays[0].clone());
+        let (_, _, w, h) = disp.overlay_dip_rect();
+        match action {
+            SlotAction::Ping { ping_id } => self.spawn_preview_ping(ping_id),
+            SlotAction::Spray { spray_id } => self.spawn_preview_spray(spray_id),
+            SlotAction::Emote { emote_ref } => {
+                self.execute_slot_action(
+                    SlotAction::Emote {
+                        emote_ref: emote_ref.clone(),
+                    },
+                    disp.index,
+                    (w as f64 * 0.56, h as f64 * 0.48),
+                );
+            }
+            _ => {}
+        }
+    }
+
     pub fn execute_slot_action(
         &mut self,
         action: SlotAction,
@@ -556,7 +584,7 @@ impl AppState {
                 if self.config.spray.play_sound {
                     let sound = builtin_spray_by_id(&spray_id)
                         .map(|b| b.sound)
-                        .unwrap_or("SRP_9");
+                        .unwrap_or(SPRAY_SOUND);
                     self.play_sound(&format!("sound:{sound}"), 0.85);
                 }
                 self.last_event = format!(

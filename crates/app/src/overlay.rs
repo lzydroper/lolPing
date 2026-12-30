@@ -7,6 +7,7 @@ use gpui_kit::{
     canvas, div, img, point, prelude::*, px, rgb, rgba, Context, ObjectFit, Path as GpuiPath,
     PathBuilder, Pixels, Point, Window,
 };
+use lolping_core::catalog::builtin_spray_by_id;
 use lolping_core::config::CustomSprayItem;
 use lolping_core::wheel::{SlotAction, WheelDef};
 use lolping_win_hook::DisplayInfo;
@@ -117,12 +118,17 @@ impl OverlayView {
         let n = def.slots.len().max(1);
         let slice_rad = TAU / (n as f32);
 
-        // Pre-rendered anti-aliased League-style wheel base texture (feathered cardinal petals,
-        // metallic radial ring, gold dividers, inner shadow groove, teal core, double gold bezel,
-        // and RMB cancel glyph).
+        let spray_slots = def
+            .slots
+            .iter()
+            .filter(|s| matches!(s.action, SlotAction::Spray { .. }))
+            .count();
+        let is_val_style = is_sub || (spray_slots > 0 && spray_slots * 2 >= n);
+
+        // Pre-rendered anti-aliased wheel base texture
         let base_tex = self
             .gfx
-            .wheel_base(raw_size, def.dead_zone_ratio, n, is_sub, dimmed);
+            .wheel_base(raw_size, def.dead_zone_ratio, n, is_val_style, dimmed);
 
         // Optional hovered slice glow wedge texture
         let hot_idx = if dimmed { None } else { hovered };
@@ -136,10 +142,12 @@ impl OverlayView {
                             lolping_core::catalog::ping_by_id(ping_id)
                                 .map(|p| p.look(colorblind).color)
                         }
-                        SlotAction::SubWheel { .. } => Some(0xA855F7),
-                        SlotAction::Spray { .. } => Some(0xF2C518),
+                        SlotAction::SubWheel { .. } => Some(0xFF4655),
+                        SlotAction::Spray { spray_id } => builtin_spray_by_id(spray_id)
+                            .map(|sp| sp.color)
+                            .or(Some(0xFF4655)),
                         SlotAction::Emote { .. } => Some(0x64D2FF),
-                        SlotAction::Command { .. } => Some(0xFF3B55),
+                        SlotAction::Command { .. } => Some(0xFF4655),
                         SlotAction::Empty => None,
                     })
                 })
@@ -200,8 +208,8 @@ impl OverlayView {
                         div()
                             .text_size(px((15.0 * scale).clamp(11.0, 17.0)))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(if is_sub {
-                                rgb(0xD8B4FE)
+                            .text_color(if is_val_style {
+                                rgb(0xECE8E1)
                             } else {
                                 rgb(0x1FA9E0)
                             })
@@ -218,8 +226,8 @@ impl OverlayView {
                         div()
                             .text_size(px((9.5 * scale).clamp(8.0, 11.0)))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(if is_sub {
-                                rgb(0xA89CC2)
+                            .text_color(if is_val_style {
+                                rgb(0x9FB4C4)
                             } else {
                                 rgb(0x6C7A7C)
                             })
@@ -227,9 +235,8 @@ impl OverlayView {
                     ),
             );
 
-        // Slice icons: authentic 48px icons at iconR = (innerR + outerR)/2
-        // Ping icons are desaturated antique-gold when idle, full-color + 1.18x when hovered!
-        // Emotes & Sprays stay full color (round clipped for emotes) and scale 1.18x on hover.
+        // Slice icons: crisp full-color PNGs at iconR = (innerR + outerR)/2 (no antique-gold filter)
+        // Idle: clean natural colors (90% opacity); Hovered: 100% opacity + 1.18x scale pop!
         let icon_ring_r = (inner_r + outer_r) * 0.5;
         let base_icon_sz = (48.0 * scale).clamp(32.0, 56.0);
 
@@ -249,7 +256,6 @@ impl OverlayView {
                 assets_dir,
                 custom_sprays,
             );
-            let is_ping = matches!(slot.action, SlotAction::Ping { .. });
             let is_emote = matches!(slot.action, SlotAction::Emote { .. });
             let is_sub_slot = matches!(slot.action, SlotAction::SubWheel { .. });
 
@@ -262,24 +268,16 @@ impl OverlayView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .opacity(if dimmed { 0.35 } else { 1.0 });
+                .opacity(if dimmed {
+                    0.35
+                } else if hot {
+                    1.0
+                } else {
+                    0.90
+                });
 
             if let Some(path) = icon_path {
-                if is_ping && !hot {
-                    if let Some(gold) = self.gfx.idle_gold_icon(&path) {
-                        icon_wrap = icon_wrap.child(
-                            img(gold)
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        );
-                    } else {
-                        icon_wrap = icon_wrap.child(
-                            img(path)
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        );
-                    }
-                } else if is_emote {
+                if is_emote {
                     icon_wrap = icon_wrap
                         .rounded(px(999.0))
                         .overflow_hidden()
@@ -293,7 +291,7 @@ impl OverlayView {
                 }
             }
 
-            // Subtle corner indicator pill on SubWheel slots so users immediately spot Level-2 expansion
+            // Crisp VALORANT crimson indicator pill on SubWheel slots
             if is_sub_slot {
                 icon_wrap = icon_wrap.child(
                     div()
@@ -304,9 +302,9 @@ impl OverlayView {
                         .py(px(1.0))
                         .rounded(px(999.0))
                         .bg(if hot {
-                            rgba(0xA855F7EE)
+                            rgba(0xFF4655F5)
                         } else {
-                            rgba(0x6D28D9CC)
+                            rgba(0xFF4655CC)
                         })
                         .text_size(px(9.0))
                         .font_weight(gpui_kit::FontWeight::BOLD)
@@ -383,15 +381,33 @@ impl Render for OverlayView {
         let now_ms = guard.now_ms();
         let mut root = div().size_full().bg(rgba(0x00000000)).relative();
 
-        // 1. Persistent Multi-Sprays (bottom-most overlay layer)
+        // 1. Persistent Multi-Sprays + VALORANT Aerosol Mist Burst FX (bottom-most overlay layer)
+        let mist_override = guard.config.spray.mist_color;
+        let mut active_mists: Vec<(f32, f32, f32, u32, f32, u64)> = Vec::new();
         for spray in guard.sprays.items().iter().filter(|s| s.display_id == disp_id) {
             let age_ms = now_ms.saturating_sub(spray.created_ms);
+            if age_ms < SPRAY_POP_ANIM_MS {
+                let mist_col = match mist_override {
+                    Some(0) => None, // disabled
+                    Some(c) => Some(c),
+                    None => Some(
+                        builtin_spray_by_id(&spray.spray_id)
+                            .map(|s| s.color)
+                            .unwrap_or(0xFF4655),
+                    ),
+                };
+                if let Some(col) = mist_col {
+                    let t = (age_ms as f32) / (SPRAY_POP_ANIM_MS as f32);
+                    active_mists.push((spray.x, spray.y, spray.size_px, col, t, spray.instance_id));
+                }
+            }
             let scale = if age_ms < SPRAY_POP_ANIM_MS {
                 let t = (age_ms as f32) / (SPRAY_POP_ANIM_MS as f32);
-                if t < 0.65 {
-                    1.38 - 0.42 * (t / 0.65)
+                // Crisp VALORANT stencil slap-in: 1.32 -> 0.97 -> 1.0
+                if t < 0.55 {
+                    1.32 - 0.35 * (t / 0.55)
                 } else {
-                    0.96 + 0.04 * ((t - 0.65) / 0.35)
+                    0.97 + 0.03 * ((t - 0.55) / 0.45)
                 }
             } else {
                 1.0
@@ -425,6 +441,51 @@ impl Render for OverlayView {
                     .h(px(sz))
                     .opacity((spray.opacity * fade).clamp(0.0, 1.0))
                     .child(img(img_path).size_full().object_fit(ObjectFit::Contain)),
+            );
+        }
+
+        if !active_mists.is_empty() {
+            root = root.child(
+                div().absolute().inset_0().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            for &(x, y, sz, col, t, seed) in &active_mists {
+                                let c = point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+                                let ease = 1.0 - (1.0 - t).powi(3);
+                                let fade = (1.0 - t).powf(1.5);
+                                // Outer colored aerosol cloud puff
+                                if let Some(cloud) = build_circle_path(c, sz * (0.28 + 0.46 * ease), None) {
+                                    window.paint_path(cloud, rgba_with_alpha(col, 0.28 * fade));
+                                }
+                                // Brief bright stencil impact flash
+                                if t < 0.35 {
+                                    let ft = 1.0 - (t / 0.35);
+                                    if let Some(flash) = build_circle_path(c, sz * (0.18 + 0.26 * t), None) {
+                                        window.paint_path(flash, rgba_with_alpha(0xECE8E1, 0.38 * ft));
+                                    }
+                                }
+                                // 12 crisp VALORANT aerosol paint droplets bursting outward
+                                for k in 0..12u64 {
+                                    let hash = (seed.wrapping_mul(2654435761) ^ k.wrapping_mul(40503)) & 0xFFFF;
+                                    let ang = (k as f32 / 12.0) * TAU + ((hash % 37) as f32 * 0.015);
+                                    let dist_mul = 0.38 + ((hash >> 5) % 40) as f32 * 0.011;
+                                    let dist = sz * dist_mul * ease;
+                                    let dot_r = (3.5 + ((hash >> 11) % 5) as f32) * (1.0 - 0.55 * t);
+                                    let dc = point(
+                                        c.x + px(dist * ang.cos()),
+                                        c.y + px(dist * ang.sin()),
+                                    );
+                                    if let Some(dot) = build_circle_path(dc, dot_r, None) {
+                                        let dot_col = if k % 3 == 0 { 0xECE8E1 } else { col };
+                                        window.paint_path(dot, rgba_with_alpha(dot_col, 0.72 * fade));
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
             );
         }
 

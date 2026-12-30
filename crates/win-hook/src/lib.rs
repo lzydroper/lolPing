@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use lolping_core::binding::MouseButton;
+use lolping_core::binding::{vk, KeyChord, ModifierSide, ModifierSpec, MouseButton};
 use lolping_core::input_sm::{
     EnvironmentProbe, InjectEvent, InputConfig, InputEvent, InputKind, InputStateMachine, SmAction,
 };
@@ -49,7 +49,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const SELF_INJECT_MARKER: usize = 0x4C50_5253; // "LPRS"
 const WM_LP_INJECT: u32 = WM_APP + 1;
 const WM_LP_CONFIG: u32 = WM_APP + 2;
+const WM_LP_CAPTURE: u32 = WM_APP + 3;
 const WATCHDOG_TIMER_ID: usize = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureOptions {
+    pub distinguish_sides: bool,
+    pub allow_mouse: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureEvent {
+    KeyChord(KeyChord),
+    MouseChord { chord: KeyChord, button: MouseButton },
+    Cancelled,
+}
+
+struct ActiveCapture {
+    opts: CaptureOptions,
+    tx: Sender<CaptureEvent>,
+    keys_down: [bool; 256],
+    pending_non_mod_vk: Option<u32>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DisplayInfo {
@@ -411,6 +432,9 @@ struct HookThreadState {
     latency: LatencyTracker,
     shared_stats: Arc<Mutex<HookLatencyStats>>,
     pending_config: Arc<Mutex<Option<InputConfig>>>,
+    pending_capture: Arc<Mutex<Option<Option<(CaptureOptions, Sender<CaptureEvent>)>>>>,
+    capture: Option<ActiveCapture>,
+    swallowed_capture_btns: Vec<MouseButton>,
 }
 
 thread_local! {
@@ -496,6 +520,66 @@ fn send_injects(injects: &[InjectEvent]) {
     }
 }
 
+fn is_modifier_vk(code: u32) -> bool {
+    matches!(
+        code,
+        vk::CONTROL
+            | vk::LCONTROL
+            | vk::RCONTROL
+            | vk::MENU
+            | vk::LMENU
+            | vk::RMENU
+            | vk::SHIFT
+            | vk::LSHIFT
+            | vk::RSHIFT
+            | vk::LWIN
+            | vk::RWIN
+    )
+}
+
+fn build_capture_chord(keys: &[bool; 256], key: Option<u32>, distinguish_sides: bool) -> KeyChord {
+    let side = |l: bool, r: bool| -> ModifierSide {
+        if distinguish_sides {
+            match (l, r) {
+                (true, false) => ModifierSide::Left,
+                (false, true) => ModifierSide::Right,
+                (true, true) => ModifierSide::Any,
+                (false, false) => ModifierSide::None,
+            }
+        } else if l || r {
+            ModifierSide::Any
+        } else {
+            ModifierSide::None
+        }
+    };
+    let mods = ModifierSpec {
+        ctrl: side(
+            keys[vk::LCONTROL as usize] || keys[vk::CONTROL as usize],
+            keys[vk::RCONTROL as usize],
+        ),
+        alt: side(
+            keys[vk::LMENU as usize] || keys[vk::MENU as usize],
+            keys[vk::RMENU as usize],
+        ),
+        shift: side(
+            keys[vk::LSHIFT as usize] || keys[vk::SHIFT as usize],
+            keys[vk::RSHIFT as usize],
+        ),
+        win: side(keys[vk::LWIN as usize], keys[vk::RWIN as usize]),
+    };
+    KeyChord { mods, key }
+}
+
+fn queue_menu_mask_if_needed(st: &mut HookThreadState, chord: KeyChord) {
+    if chord.mods.alt != ModifierSide::None || chord.mods.win != ModifierSide::None {
+        st.pending_injects.push(InjectEvent::KeyDown(vk::NONAME_MASK));
+        st.pending_injects.push(InjectEvent::KeyUp(vk::NONAME_MASK));
+        unsafe {
+            let _ = PostThreadMessageW(st.thread_id, WM_LP_INJECT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 fn process_hook_event(ev: InputEvent) -> bool {
     let t0 = LatencyTracker::now_ticks();
     HOOK_STATE.with(|cell| {
@@ -503,6 +587,108 @@ fn process_hook_event(ev: InputEvent) -> bool {
         let Some(st) = guard.as_mut() else {
             return false;
         };
+
+        // Keep OS mouse-button symmetry for any MouseDown swallowed during capture
+        if !ev.self_injected {
+            if let InputKind::MouseUp(btn) = ev.kind {
+                if let Some(pos) = st.swallowed_capture_btns.iter().position(|b| *b == btn) {
+                    st.swallowed_capture_btns.remove(pos);
+                    return true;
+                }
+            }
+        }
+
+        // Live shortcut / mouse-chord recording mode
+        if !ev.self_injected && st.capture.is_some() {
+            match ev.kind {
+                InputKind::MouseMove => return false,
+                InputKind::KeyDown(code) => {
+                    if code == vk::ESCAPE {
+                        if let Some(cap) = st.capture.take() {
+                            let _ = cap.tx.send(CaptureEvent::Cancelled);
+                        }
+                        return true;
+                    }
+                    let mut finish_chord: Option<(KeyChord, Sender<CaptureEvent>)> = None;
+                    if let Some(cap) = st.capture.as_mut() {
+                        if (code as usize) < 256 {
+                            cap.keys_down[code as usize] = true;
+                        }
+                        if !is_modifier_vk(code) {
+                            if cap.opts.allow_mouse {
+                                cap.pending_non_mod_vk = Some(code);
+                            } else {
+                                let chord = build_capture_chord(
+                                    &cap.keys_down,
+                                    Some(code),
+                                    cap.opts.distinguish_sides,
+                                );
+                                finish_chord = Some((chord, cap.tx.clone()));
+                            }
+                        }
+                    }
+                    if let Some((chord, tx)) = finish_chord {
+                        st.capture = None;
+                        queue_menu_mask_if_needed(st, chord);
+                        let _ = tx.send(CaptureEvent::KeyChord(chord));
+                    }
+                    return !is_modifier_vk(code);
+                }
+                InputKind::KeyUp(code) => {
+                    let mut finish_chord: Option<(KeyChord, Sender<CaptureEvent>)> = None;
+                    if let Some(cap) = st.capture.as_mut() {
+                        if cap.pending_non_mod_vk == Some(code) {
+                            let chord = build_capture_chord(
+                                &cap.keys_down,
+                                Some(code),
+                                cap.opts.distinguish_sides,
+                            );
+                            finish_chord = Some((chord, cap.tx.clone()));
+                        }
+                        if (code as usize) < 256 {
+                            cap.keys_down[code as usize] = false;
+                        }
+                    }
+                    if let Some((chord, tx)) = finish_chord {
+                        st.capture = None;
+                        queue_menu_mask_if_needed(st, chord);
+                        let _ = tx.send(CaptureEvent::KeyChord(chord));
+                        return true;
+                    }
+                    return false;
+                }
+                InputKind::MouseDown(btn) => {
+                    let mut finish_mouse: Option<(KeyChord, MouseButton, Sender<CaptureEvent>)> =
+                        None;
+                    if let Some(cap) = st.capture.as_ref() {
+                        if cap.opts.allow_mouse {
+                            let chord = build_capture_chord(
+                                &cap.keys_down,
+                                cap.pending_non_mod_vk,
+                                cap.opts.distinguish_sides,
+                            );
+                            // Allow bare Left click to pass through so user can click "Cancel" in UI
+                            // without locking out their left mouse button; any modified Left click or
+                            // any Right/Middle/X1/X2 click is captured immediately!
+                            if btn == MouseButton::Left && chord.is_empty() {
+                                return false;
+                            }
+                            finish_mouse = Some((chord, btn, cap.tx.clone()));
+                        }
+                    }
+                    if let Some((chord, btn, tx)) = finish_mouse {
+                        st.capture = None;
+                        st.swallowed_capture_btns.push(btn);
+                        queue_menu_mask_if_needed(st, chord);
+                        let _ = tx.send(CaptureEvent::MouseChord { chord, button: btn });
+                        return true;
+                    }
+                    return false;
+                }
+                InputKind::MouseUp(_) => return false,
+            }
+        }
+
         let r = st.sm.on_event(ev, &st.probe);
         for act in r.actions {
             let _ = st.action_tx.send(act);
@@ -607,6 +793,7 @@ pub struct HookHandle {
     join: Option<thread::JoinHandle<()>>,
     stats: Arc<Mutex<HookLatencyStats>>,
     pending_config: Arc<Mutex<Option<InputConfig>>>,
+    pending_capture: Arc<Mutex<Option<Option<(CaptureOptions, Sender<CaptureEvent>)>>>>,
 }
 
 impl HookHandle {
@@ -617,8 +804,10 @@ impl HookHandle {
         let (tid_tx, tid_rx) = mpsc::channel::<Result<u32, String>>();
         let stats = Arc::new(Mutex::new(HookLatencyStats::default()));
         let pending_config = Arc::new(Mutex::new(None));
+        let pending_capture = Arc::new(Mutex::new(None));
         let stats_clone = Arc::clone(&stats);
         let cfg_clone = Arc::clone(&pending_config);
+        let cap_clone = Arc::clone(&pending_capture);
 
         let join = thread::Builder::new()
             .name("lolping-win-hook".into())
@@ -638,6 +827,9 @@ impl HookHandle {
                         latency: LatencyTracker::new(),
                         shared_stats: stats_clone,
                         pending_config: cfg_clone,
+                        pending_capture: cap_clone,
+                        capture: None,
+                        swallowed_capture_btns: Vec::new(),
                     });
                 });
 
@@ -676,6 +868,24 @@ impl HookHandle {
                                                     for act in r.actions {
                                                         let _ = st.action_tx.send(act);
                                                     }
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                WM_LP_CAPTURE => {
+                                    HOOK_STATE.with(|cell| {
+                                        if let Some(st) = cell.borrow_mut().as_mut() {
+                                            if let Ok(mut g) = st.pending_capture.lock() {
+                                                if let Some(req) = g.take() {
+                                                    st.capture = req.map(|(opts, tx)| {
+                                                        ActiveCapture {
+                                                            opts,
+                                                            tx,
+                                                            keys_down: [false; 256],
+                                                            pending_non_mod_vk: None,
+                                                        }
+                                                    });
                                                 }
                                             }
                                         }
@@ -723,7 +933,28 @@ impl HookHandle {
             join: Some(join),
             stats,
             pending_config,
+            pending_capture,
         })
+    }
+
+    pub fn start_capture(&self, opts: CaptureOptions) -> mpsc::Receiver<CaptureEvent> {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut g) = self.pending_capture.lock() {
+            *g = Some(Some((opts, tx)));
+        }
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_LP_CAPTURE, WPARAM(0), LPARAM(0));
+        }
+        rx
+    }
+
+    pub fn stop_capture(&self) {
+        if let Ok(mut g) = self.pending_capture.lock() {
+            *g = Some(None);
+        }
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_LP_CAPTURE, WPARAM(0), LPARAM(0));
+        }
     }
 
     pub fn update_config(&self, cfg: InputConfig) {

@@ -176,10 +176,10 @@ fn main() {
             // 2. Open frameless macOS System Settings–style Settings window with integrated TitleBar.
             let settings_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::new(px(110.0), px(80.0)),
+                    origin: Point::new(px(90.0), px(65.0)),
                     size: Size {
-                        width: px(960.0),
-                        height: px(660.0),
+                        width: px(1040.0),
+                        height: px(690.0),
                     },
                 })),
                 focus: !smoke_test,

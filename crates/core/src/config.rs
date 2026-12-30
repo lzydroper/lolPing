@@ -215,7 +215,7 @@ pub fn default_wheels() -> Vec<WheelDef> {
                 ping_slot("missing", "敌人不见了"),
                 WheelSlot {
                     label: Some("喷漆 ▸".into()),
-                    accent_color: Some(0xFF8A3FFC),
+                    accent_color: Some(0xFF4655),
                     action: SlotAction::SubWheel {
                         wheel_id: WheelId::new("spray_sub"),
                         open_mode: SubWheelOpenMode::default(),
@@ -228,54 +228,56 @@ pub fn default_wheels() -> Vec<WheelDef> {
         },
         WheelDef {
             id: WheelId::new("spray_sub"),
-            name: "喷漆与表情".into(),
+            name: "瓦罗兰特喷漆".into(),
             size_px: 460.0,
             dead_zone_ratio: 0.287,
             slots: vec![
                 WheelSlot {
-                    label: Some("问号喷漆".into()),
-                    accent_color: Some(0xF2C518),
+                    label: Some("复活我，捷风！".into()),
+                    accent_color: Some(0x38BDF8),
                     action: SlotAction::Spray {
-                        spray_id: "default_missing".into(),
+                        spray_id: "val_revive_jett".into(),
                     },
                 },
                 WheelSlot {
-                    label: Some("捂脸喷漆".into()),
-                    accent_color: Some(0x2E8BFF),
+                    label: Some("拿下！".into()),
+                    accent_color: Some(0xFF4655),
                     action: SlotAction::Spray {
-                        spray_id: "spray_facepalm".into(),
+                        spray_id: "val_clutch".into(),
                     },
                 },
                 WheelSlot {
-                    label: Some("弱爆喷漆".into()),
-                    accent_color: Some(0xFF9F0A),
+                    label: Some("皮蛋萌舞".into()),
+                    accent_color: Some(0xA855F7),
                     action: SlotAction::Spray {
-                        spray_id: "spray_unworthy_cn".into(),
+                        spray_id: "val_wingman_dance".into(),
                     },
                 },
                 WheelSlot {
-                    label: Some("GG 爱心".into()),
-                    accent_color: Some(0xFF375F),
+                    label: Some("笑哭了".into()),
+                    accent_color: Some(0xFACC15),
                     action: SlotAction::Spray {
-                        spray_id: "spray_gg_heart".into(),
+                        spray_id: "val_laugh_cry".into(),
                     },
                 },
                 WheelSlot {
-                    label: Some("捂脸表情".into()),
-                    accent_color: Some(0x64D2FF),
-                    action: SlotAction::Emote {
-                        emote_ref: "facepalm".into(),
+                    label: Some("乖狗狗".into()),
+                    accent_color: Some(0x17E5B4),
+                    action: SlotAction::Spray {
+                        spray_id: "val_good_boy".into(),
                     },
                 },
                 WheelSlot {
                     label: Some("清空喷漆".into()),
-                    accent_color: Some(0xFF3B55),
+                    accent_color: Some(0xFF4655),
                     action: SlotAction::Command {
                         command: WheelCommand::ClearAllSprays,
                     },
                 },
             ],
-            center_action: None,
+            center_action: Some(SlotAction::Spray {
+                spray_id: "val_valorant_logo".into(),
+            }),
         },
     ]
 }
@@ -303,7 +305,7 @@ pub fn default_bindings() -> Vec<Binding> {
                 button: MouseButton::Right,
             },
             click_action: Some(SlotAction::Spray {
-                spray_id: "default_missing".into(),
+                spray_id: "val_revive_jett".into(),
             }),
             cancel: CancelPolicy::Auto,
             target: BindingTarget::OpenWheel {
