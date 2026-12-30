@@ -740,6 +740,107 @@ impl HookHandle {
     }
 }
 
+/// Opens a native Windows file picker for PNG / WebP / GIF / JPG images.
+pub fn pick_image_file_dialog() -> Option<std::path::PathBuf> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut file_buf = [0u16; 1024];
+    let filter: Vec<u16> = "图片文件 (*.png;*.webp;*.gif;*.jpg)\0*.png;*.webp;*.gif;*.jpg\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "选择喷漆或表情图片\0".encode_utf16().collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..end]);
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path_str))
+    }
+}
+
+/// Enumerates deduplicated process stems of visible titled desktop apps (for the App Exceptions picker).
+pub fn list_running_apps() -> Vec<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, IsWindowVisible};
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<String>) };
+        if out.len() >= 48 {
+            return BOOL(0);
+        }
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize) != 0 {
+                return BOOL(1);
+            }
+            if GetWindowTextLengthW(hwnd) <= 0 {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == GetCurrentProcessId() {
+                return BOOL(1);
+            }
+            let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return BOOL(1);
+            };
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            let name = if QueryFullProcessImageNameW(
+                proc,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok()
+                && size > 0
+            {
+                let full = String::from_utf16_lossy(&buf[..size as usize]);
+                full.rsplit(['\\', '/'])
+                    .next()
+                    .map(|s| s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")).unwrap_or(s).to_string())
+            } else {
+                None
+            };
+            let _ = windows::Win32::Foundation::CloseHandle(proc);
+            if let Some(stem) = name {
+                let low = stem.to_ascii_lowercase();
+                if !matches!(
+                    low.as_str(),
+                    "explorer" | "applicationframehost" | "textinputhost" | "shellexperiencehost" | "searchhost"
+                ) && !out.iter().any(|x| x.eq_ignore_ascii_case(&stem))
+                {
+                    out.push(stem);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut apps: Vec<String> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut apps as *mut Vec<String> as isize));
+    }
+    apps.sort_by_key(|a| a.to_ascii_lowercase());
+    apps
+}
+
 /// Injects a +1px then -1px mouse nudge (net 0px displacement, no click) for automated hook-liveness verification.
 pub fn send_noop_mouse_move_probe() -> u32 {
     let make = |dx: i32| INPUT {

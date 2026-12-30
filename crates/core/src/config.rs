@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 use crate::binding::{
     vk, Binding, BindingTarget, CancelPolicy, KeyChord, ModifierSpec, MouseButton, TriggerMode,
@@ -7,6 +8,15 @@ use crate::spray::SpraySettings;
 use crate::wheel::{
     SlotAction, SubWheelOpenMode, WheelCatalog, WheelCommand, WheelDef, WheelId, WheelSlot,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSprayItem {
+    pub id: String,
+    pub name: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub sound: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -20,6 +30,12 @@ pub struct AppConfig {
     pub pause_in_fullscreen: bool,
     #[serde(default)]
     pub skip_apps: Vec<String>,
+    #[serde(default = "default_ping_size")]
+    pub ping_size_px: f32,
+    #[serde(default = "default_ping_duration")]
+    pub ping_duration_s: f32,
+    #[serde(default = "default_emote_size")]
+    pub emote_size_px: f32,
     #[serde(default = "default_volume")]
     pub volume: f32,
     #[serde(default)]
@@ -29,7 +45,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub colorblind_pings: bool,
     #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default)]
     pub spray: SpraySettings,
+    #[serde(default)]
+    pub custom_sprays: Vec<CustomSprayItem>,
     #[serde(default = "default_wheels")]
     pub wheels: Vec<WheelDef>,
     #[serde(default = "default_bindings")]
@@ -45,6 +65,15 @@ fn default_true() -> bool {
 fn default_drag_threshold() -> i32 {
     8
 }
+fn default_ping_size() -> f32 {
+    110.0
+}
+fn default_ping_duration() -> f32 {
+    3.2
+}
+fn default_emote_size() -> f32 {
+    150.0
+}
 fn default_volume() -> f32 {
     0.7
 }
@@ -57,11 +86,16 @@ impl Default for AppConfig {
             drag_threshold_px: default_drag_threshold(),
             pause_in_fullscreen: true,
             skip_apps: Vec::new(),
+            ping_size_px: default_ping_size(),
+            ping_duration_s: default_ping_duration(),
+            emote_size_px: default_emote_size(),
             volume: default_volume(),
             muted: false,
             tick_sound: true,
             colorblind_pings: false,
+            launch_at_startup: false,
             spray: SpraySettings::default(),
+            custom_sprays: Vec::new(),
             wheels: default_wheels(),
             bindings: default_bindings(),
         }
@@ -71,9 +105,12 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn normalized(mut self) -> Self {
         self.drag_threshold_px = self.drag_threshold_px.clamp(2, 48);
+        self.ping_size_px = self.ping_size_px.clamp(60.0, 220.0);
+        self.ping_duration_s = self.ping_duration_s.clamp(1.0, 8.0);
+        self.emote_size_px = self.emote_size_px.clamp(80.0, 300.0);
         self.volume = self.volume.clamp(0.0, 1.0);
         self.spray = self.spray.normalized();
-        if self.wheels.is_empty() {
+        if self.wheels.is_empty() || WheelCatalog::new(self.wheels.clone()).validate().is_err() {
             self.wheels = default_wheels();
         }
         if self.bindings.is_empty() {
@@ -84,6 +121,54 @@ impl AppConfig {
 
     pub fn catalog(&self) -> WheelCatalog {
         WheelCatalog::new(self.wheels.clone())
+    }
+
+    pub fn default_path() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            PathBuf::from(appdata).join("lolPing-rs").join("config.toml")
+        } else {
+            PathBuf::from("config.toml")
+        }
+    }
+
+    /// Loads TOML configuration from `path`, falling back to defaults and backing up corrupt files.
+    pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
+        if !path.exists() {
+            return (Self::default().normalized(), None);
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<Self>(&text) {
+                Ok(cfg) => (cfg.normalized(), None),
+                Err(err) => {
+                    let bak = path.with_extension("bak.toml");
+                    let _ = std::fs::copy(path, &bak);
+                    (
+                        Self::default().normalized(),
+                        Some(format!(
+                            "配置文件解析失败（已备份到 {}）：{}",
+                            bak.display(),
+                            err
+                        )),
+                    )
+                }
+            },
+            Err(err) => (
+                Self::default().normalized(),
+                Some(format!("读取配置失败：{err}")),
+            ),
+        }
+    }
+
+    /// Atomically persists configuration via a sibling `.tmp` file + rename.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| format!("serialize toml: {e}"))?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("write temp config: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename config: {e}"))?;
+        Ok(())
     }
 }
 
@@ -129,34 +214,48 @@ pub fn default_wheels() -> Vec<WheelDef> {
         },
         WheelDef {
             id: WheelId::new("spray_sub"),
-            name: "喷漆轮盘".into(),
+            name: "喷漆与表情".into(),
             size_px: 440.0,
             dead_zone_ratio: 0.287,
             slots: vec![
                 WheelSlot {
-                    label: Some("喷漆 1".into()),
-                    accent_color: None,
+                    label: Some("问号喷漆".into()),
+                    accent_color: Some(0xF2C518),
                     action: SlotAction::Spray {
                         spray_id: "default_missing".into(),
                     },
                 },
                 WheelSlot {
-                    label: Some("捂脸".into()),
-                    accent_color: None,
+                    label: Some("捂脸喷漆".into()),
+                    accent_color: Some(0x2E8BFF),
+                    action: SlotAction::Spray {
+                        spray_id: "spray_facepalm".into(),
+                    },
+                },
+                WheelSlot {
+                    label: Some("弱爆喷漆".into()),
+                    accent_color: Some(0xFF9F0A),
+                    action: SlotAction::Spray {
+                        spray_id: "spray_unworthy_cn".into(),
+                    },
+                },
+                WheelSlot {
+                    label: Some("GG 爱心".into()),
+                    accent_color: Some(0xFF375F),
+                    action: SlotAction::Spray {
+                        spray_id: "spray_gg_heart".into(),
+                    },
+                },
+                WheelSlot {
+                    label: Some("捂脸表情".into()),
+                    accent_color: Some(0x64D2FF),
                     action: SlotAction::Emote {
                         emote_ref: "facepalm".into(),
                     },
                 },
                 WheelSlot {
-                    label: Some("弱爆".into()),
-                    accent_color: None,
-                    action: SlotAction::Emote {
-                        emote_ref: "unworthy_cn".into(),
-                    },
-                },
-                WheelSlot {
                     label: Some("清空喷漆".into()),
-                    accent_color: Some(0xFFFF3B55),
+                    accent_color: Some(0xFF3B55),
                     action: SlotAction::Command {
                         command: WheelCommand::ClearAllSprays,
                     },

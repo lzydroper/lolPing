@@ -453,3 +453,72 @@ fn triggers_conflict(a: &TriggerMode, b: &TriggerMode) -> bool {
         _ => false,
     }
 }
+
+pub fn mouse_button_label(btn: MouseButton) -> &'static str {
+    match btn {
+        MouseButton::Left => "左键",
+        MouseButton::Right => "右键",
+        MouseButton::Middle => "中键",
+        MouseButton::X1 => "侧键4",
+        MouseButton::X2 => "侧键5",
+    }
+}
+
+pub fn vk_label(code: u32) -> String {
+    match code {
+        vk::BACK => "Backspace".into(),
+        vk::TAB => "Tab".into(),
+        vk::CAPITAL => "CapsLock".into(),
+        vk::ESCAPE => "Esc".into(),
+        0x20 => "Space".into(),
+        0x30..=0x39 => ((code as u8) as char).to_string(),
+        0x41..=0x5A => ((code as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", code - 0x6F),
+        0xC0 => "`".into(),
+        _ => format!("VK(0x{code:02X})"),
+    }
+}
+
+pub fn format_chord(chord: KeyChord) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let push_mod = |parts: &mut Vec<String>, side: ModifierSide, name: &str| match side {
+        ModifierSide::None => {}
+        ModifierSide::Any => parts.push(name.into()),
+        ModifierSide::Left => parts.push(format!("L{name}")),
+        ModifierSide::Right => parts.push(format!("R{name}")),
+    };
+    push_mod(&mut parts, chord.mods.ctrl, "Ctrl");
+    push_mod(&mut parts, chord.mods.alt, "Alt");
+    push_mod(&mut parts, chord.mods.shift, "Shift");
+    push_mod(&mut parts, chord.mods.win, "Win");
+    if let Some(k) = chord.key {
+        parts.push(vk_label(k));
+    }
+    if parts.is_empty() {
+        "未设置".into()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+pub fn format_trigger(t: &TriggerMode) -> String {
+    match t {
+        TriggerMode::KeyDrag { chord, button } => {
+            format!("{} + {}拖", format_chord(*chord), mouse_button_label(*button))
+        }
+        TriggerMode::MouseDrag { button } => format!("按住{}拖", mouse_button_label(*button)),
+        TriggerMode::KeyHold { chord } => format!("按住 {}", format_chord(*chord)),
+        TriggerMode::KeyToggle { chord, confirm_button } => {
+            format!(
+                "点按 {}（{}确认）",
+                format_chord(*chord),
+                mouse_button_label(*confirm_button)
+            )
+        }
+        TriggerMode::KeyClick { chord, button } => {
+            format!("{} + {}点击", format_chord(*chord), mouse_button_label(*button))
+        }
+        TriggerMode::InstantHotkey { chord } => format_chord(*chord),
+    }
+}
+

@@ -1,4 +1,5 @@
 pub mod binding;
+pub mod catalog;
 pub mod config;
 pub mod input_sm;
 pub mod spray;
