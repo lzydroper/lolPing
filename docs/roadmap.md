@@ -36,21 +36,21 @@
 
 ---
 
-## 二、v1.x 打磨与正式发行计划（待办）
+## 二、v1.x 打磨与正式发行计划
 
-### P0 — 正式发行版打包与体验收尾
-- [ ] **无黑窗 Release 构建**：在 `crates/app/src/main.rs` 加入 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`，产出轻量单文件/便携目录发行包（附带 `assets/` 与 `build/icon.ico`），验证 `cargo build --release` 零警告。
-- [ ] **便携模式（Portable Mode）**：参考原版逻辑，检测可执行文件旁是否存在 `portable.txt`；存在时将 `config.toml` 与导入素材存放在同级 `data/` 目录，与系统安装版隔离。
-- [ ] **打包分发脚本**：提供 PowerShell 发布脚本打包便携压缩包（`.zip`）与可选安装程序（Inno Setup / WiX）。
+### P0 — 正式发行版打包与体验收尾（v1.1 已完成）
+- [x] **无黑窗 Release 构建与可观测性**：在 `crates/app/src/main.rs` 启用 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`，配置 `[profile.release]`（`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`），新增零额外依赖轮转日志（`<data_dir>/logs/lolping.log`）与全局 panic 落盘钩子（`crash.log`）；验证 `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo build --release` 零警告。
+- [x] **冷启动 10× 提速**：24 条 WAV 信号/喷漆音效同步秒加载，44 条 Ogg Opus 表情原声改为 `OggS/OpusHead` 快速识别 + 多线程后台并行预热 + 按需即时解码。
+- [x] **双模式路径契约（Portable vs Installed）**：在 `crates/core/src/paths.rs` 实现 `portable.txt` 检测、资源优先级（`<exe_dir>/assets` 优先，兼容 `cwd = C:\Windows\System32` 开机自启）、自定义素材托管复制与相对路径存储（100% 向下兼容旧版 v1 绝对路径）；便携模式下自动禁用开机自启并展示提示；托盘图标改为优先读取嵌入 `.exe` 的 Win32 资源图标且单实例二次启动通过托盘消息窗稳定唤起设置页。
+- [x] **便携目录打包脚本**：提供 [package-portable.ps1](file:///E:/Code/Rust/lolping/scripts/package-portable.ps1) 一键产出纯净便携压缩包（`lolPing-v1.1.0-win-x64-portable.zip`，自动排除未使用的 `assets/ui/`）。
 
-### P1 — 自定义自由度进阶增强
-- [ ] **轮盘重命名与子轮盘触发参数可视化**：在「轮盘」页支持直接编辑轮盘名称，并可为每个二级轮盘槽位单独调整悬停触发时长（`ms`）或外推阈值。
-- [ ] **自定义导入素材绑定独立音效与入场动效**：
-  - 允许为自定义导入的信号/喷漆/表情单独指定播放音效（内置 68 条音效任选，或导入自定义 `.wav/.mp3/.ogg`）；
-  - 搬运原版 `emoteFx` 的 13 种入场/抖动/弹跳动效供自定义表情挑选。
-- [ ] **在线浏览与一键下载 900+ 瓦罗兰特喷漆图鉴**：在「轮盘 → 喷漆」资产池增加可选「在线图鉴」弹窗，直接检索 `valorant-api.com/v1/sprays?language=zh-CN` 并将喜欢的喷漆/动图一键缓存到本地（支持搜索中文名与预览）。
-- [ ] **多显示器热插拔全量重建**：当系统运行中途新增或拔出显示器时，动态新增/销毁对应 `OverlayView` 窗口（目前支持已有显示器分辨率与 DPI 变更同步）。
-- [ ] **配置导入/导出与备份**：支持一键导出/导入完整配置（含轮盘布局与快捷键方案），方便重装或跨机器迁移。
+### P1 — 自定义自由度进阶增强（v1.1 核心已完成）
+- [x] **`settings.rs` 按页模块化拆分**：164 KB 单文件无回归拆分为 `crates/app/src/settings/{mod,shortcuts,wheels,effects,sound,general}.rs`。
+- [x] **轮盘重命名与子轮盘触发参数可视化**：在「轮盘」页支持直接输入改名，并在选中二级轮盘槽位时可视化调整触发模式（悬停+外推 / 仅悬停 / 仅外推）、悬停时长（`50..=500 ms`）与外推半径（`85%..=140%`）。
+- [x] **自定义导入素材绑定独立音效与 6 种纯净入场动效**：支持为自定义信号/喷漆/表情绑定内置音效或导入 `.wav/.mp3/.ogg/.flac` 音频；对齐 `main` 分支最新决策（commit `36f8830`）实现 6 种纯净表情动效（默认弹出、旋转入场、弹跳落地、闪光聚焦、钟摆摇曳、心跳脉动，支持平滑双线性旋转缓存）。
+- [x] **多显示器热插拔全量重建**：基于 Win32 `MONITORINFOEXW::szDevice` 的稳定显示器标识，运行时通过 GPUI `AsyncApp::open_window` 与 `window.remove_window()` 动态增删透明穿透 `OverlayView` 窗口。
+- [x] **配置导入/导出与备份**：内置零越界校验纯 Rust PKZIP 模块（`crates/core/src/bundle.rs`），支持一键导出含 `config.toml` + `custom/` 自定义素材的 `.zip` 迁移包，导入同时兼容 `.zip` 与纯 `.toml`。
+- [ ] **在线浏览与一键下载 900+ 瓦罗兰特喷漆图鉴（v1.2 待办）**：在「轮盘 → 喷漆」资产池增加可选「在线图鉴」弹窗，分页检索 `valorant-api.com/v1/sprays?language=zh-CN`（已通过技术原型验证分页 + 磁盘缓存 + `rustls` + 64 项内存 LRU 方案）。
 
 ### P2 — 细节体验抛光
 - [ ] **静态喷漆独立轻量窗口模式（可选）**：当屏幕有常驻喷漆但无轮盘/信号动画时，评估以仅包裹喷漆包围盒的紧凑穿透窗承载，进一步降低对第三方截图工具识窗的影响。
