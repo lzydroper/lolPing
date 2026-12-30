@@ -54,29 +54,78 @@ impl SettingsView {
         let mut tab_pills = div().flex().flex_wrap().items_center().gap(px(6.0));
         for (i, w) in wheels.iter().enumerate() {
             let active = i == cur_idx;
-            tab_pills = tab_pills.child(
-                div()
-                    .id(SharedString::from(format!("w-sel-{i}")))
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .bg(if active { p.accent } else { p.btn_bg })
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.btn_border })
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if active { rgb(0xFFFFFF) } else { p.btn_text })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_wheel_idx = i;
-                        this.wheel_selection = WheelSelection::Slot(0);
-                        cx.notify();
-                    }))
-                    .child(w.name.clone()),
-            );
+            if active
+                && self.renaming_wheel
+                && let Some(input_state) = &self.wheel_name_input
+            {
+                let input_clone = input_state.clone();
+                tab_pills = tab_pills.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .w(px(136.0))
+                                .child(Input::new(input_state).cleanable(false)),
+                        )
+                        .child(self.mac_primary_btn("w-rename-save", "保存", p).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let new_name = input_clone.read(cx).value().trim().to_string();
+                                if !new_name.is_empty()
+                                    && let Ok(mut g) = this.shared.lock()
+                                    && let Some(wh) = g.config.wheels.get_mut(cur_idx)
+                                {
+                                    wh.name = new_name.chars().take(24).collect();
+                                    g.apply_config_change();
+                                }
+                                this.renaming_wheel = false;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(self.mac_btn("w-rename-cancel", "取消", p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.renaming_wheel = false;
+                                this.wheel_name_synced_id = None;
+                                cx.notify();
+                            }),
+                        )),
+                );
+            } else {
+                tab_pills = tab_pills.child(
+                    div()
+                        .id(SharedString::from(format!("w-sel-{i}")))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .bg(if active { p.accent } else { p.btn_bg })
+                        .border_1()
+                        .border_color(if active { p.accent } else { p.btn_border })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if active { rgb(0xFFFFFF) } else { p.btn_text })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_wheel_idx = i;
+                            this.wheel_selection = WheelSelection::Slot(0);
+                            this.renaming_wheel = false;
+                            cx.notify();
+                        }))
+                        .child(w.name.clone()),
+                );
+            }
         }
 
         let mut right_actions = div().flex_shrink_0().flex().items_center().gap(px(6.0));
+        if !self.renaming_wheel {
+            right_actions = right_actions.child(self.mac_btn("w-rename-start", "重命名", p).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.wheel_name_synced_id = None;
+                    this.renaming_wheel = true;
+                    cx.notify();
+                }),
+            ));
+        }
         right_actions = right_actions
             .child(
                 self.mac_primary_btn("w-new", "+ 新建轮盘", p)
@@ -122,6 +171,7 @@ impl SettingsView {
                             });
                             this.selected_wheel_idx = g.config.wheels.len() - 1;
                             this.wheel_selection = WheelSelection::Slot(0);
+                            this.renaming_wheel = false;
                             g.apply_config_change();
                         }
                         cx.notify();
@@ -136,6 +186,7 @@ impl SettingsView {
                         }
                         this.selected_wheel_idx = 0;
                         this.wheel_selection = WheelSelection::Slot(0);
+                        this.renaming_wheel = false;
                         cx.notify();
                     })),
             );
@@ -144,12 +195,15 @@ impl SettingsView {
                 self.mac_danger_btn("w-del-cur", "删除", p)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Ok(mut g) = this.shared.lock()
-                            && g.config.wheels.len() > 1 && cur_idx < g.config.wheels.len() {
-                                g.config.wheels.remove(cur_idx);
-                                g.apply_config_change();
-                            }
+                            && g.config.wheels.len() > 1
+                            && cur_idx < g.config.wheels.len()
+                        {
+                            g.config.wheels.remove(cur_idx);
+                            g.apply_config_change();
+                        }
                         this.selected_wheel_idx = cur_idx.saturating_sub(1);
                         this.wheel_selection = WheelSelection::Slot(0);
+                        this.renaming_wheel = false;
                         cx.notify();
                     })),
             );
@@ -177,42 +231,7 @@ impl SettingsView {
         };
         let sz_px = w.size_px.round() as i32;
 
-        // Compact single-row 外观 & 重命名 card (Rename + Diameter + Slot Count + Slice Labels switch)
-        let rename_group = if let Some(input_state) = &self.wheel_name_input {
-            let input_clone = input_state.clone();
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_secondary)
-                        .child("名称"),
-                )
-                .child(
-                    div()
-                        .w(px(126.0))
-                        .child(Input::new(input_state).cleanable(false)),
-                )
-                .child(self.mac_btn("w-rename-save", "改名", p).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        let new_name = input_clone.read(cx).value().trim().to_string();
-                        if !new_name.is_empty()
-                            && let Ok(mut g) = this.shared.lock()
-                            && let Some(wh) = g.config.wheels.get_mut(cur_idx)
-                        {
-                            wh.name = new_name.chars().take(24).collect();
-                            g.apply_config_change();
-                        }
-                        cx.notify();
-                    }),
-                ))
-        } else {
-            div()
-        };
-
+        // Compact single-row 外观 card (Diameter + Slot Count + Slice Labels switch)
         root = root.child(
             div()
                 .w_full()
@@ -227,7 +246,6 @@ impl SettingsView {
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
-                .child(rename_group)
                 .child(
                     div()
                         .flex()
@@ -1554,7 +1572,7 @@ impl SettingsView {
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child("点击任意素材即刻替换左侧已选槽位并在桌面预览；自定义素材点左上 ⚙ 可配音效与动效"),
+                    .child("点击素材替换选中槽位并预览；自定义素材点 ⚙ 配音效与动效"),
             )
             .when_some(custom_inspector, |el, panel| el.child(panel))
             .child(

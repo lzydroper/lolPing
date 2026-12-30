@@ -318,6 +318,7 @@ impl SettingsView {
                                                     this.selected_wheel_idx = 0;
                                                     this.wheel_selection = WheelSelection::Slot(0);
                                                     this.wheel_name_synced_id = None;
+                                                    this.renaming_wheel = false;
                                                     this.editing_custom_item = None;
                                                 }
                                                 Err(err) => {
