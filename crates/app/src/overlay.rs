@@ -1,5 +1,4 @@
 use std::f32::consts::TAU;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -9,6 +8,7 @@ use gpui_kit::{
 };
 use lolping_core::catalog::builtin_spray_by_id;
 use lolping_core::config::CustomSprayItem;
+use lolping_core::paths::AppPaths;
 use lolping_core::wheel::{SlotAction, WheelDef};
 use lolping_win_hook::DisplayInfo;
 
@@ -19,6 +19,229 @@ use crate::state::{
     SPRAY_POP_ANIM_MS,
 };
 use crate::wheel_gfx::WheelGfxCache;
+
+struct WheelLayerRender {
+    def: WheelDef,
+    center: (f64, f64),
+    hovered: Option<usize>,
+    is_sub: bool,
+    dimmed: bool,
+}
+
+/// Evaluated transform parameters for the 6 clean custom emote effects (`v0..v5`, matching `main` 36f8830).
+struct EmoteFxPose {
+    offset_x: f32,
+    offset_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    rotate_deg: f32,
+    opacity: f32,
+    /// Optional halo circle behind the emote `(rgb, radius_ratio, alpha)`.
+    halo: Option<(u32, f32, f32)>,
+}
+
+fn eval_emote_fx(fx: u8, elapsed: f32, dur: f32, size: f32) -> EmoteFxPose {
+    let rem = (dur - elapsed).max(0.0);
+    let plain_out = |out_dur: f32| -> (f32, f32) {
+        if rem < out_dur {
+            let u = 1.0 - (rem / out_dur).clamp(0.0, 1.0);
+            (1.0 - 0.15 * u, 1.0 - u)
+        } else {
+            (1.0, 1.0)
+        }
+    };
+
+    match fx {
+        // v1: spins in (-220deg -> +14deg -> 0) and gently sways (±2.5deg)
+        1 => {
+            let (rot, sc, alpha_in) = if elapsed < 0.55 {
+                let u = (elapsed / 0.55).clamp(0.0, 1.0);
+                if u < 0.70 {
+                    let t = u / 0.70;
+                    let ease = 1.0 - (1.0 - t).powi(3);
+                    (-220.0 + 234.0 * ease, 0.2 + 0.86 * ease, ease)
+                } else {
+                    let t = (u - 0.70) / 0.30;
+                    (14.0 * (1.0 - t), 1.06 - 0.06 * t, 1.0)
+                }
+            } else {
+                let sway = (((elapsed - 0.55) * TAU / 2.2).sin()) * 2.5;
+                (sway, 1.0, 1.0)
+            };
+            let (sc_out, a_out) = plain_out(0.35);
+            EmoteFxPose {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                scale_x: sc * sc_out,
+                scale_y: sc * sc_out,
+                rotate_deg: rot,
+                opacity: alpha_in * a_out,
+                halo: None,
+            }
+        }
+        // v2: drops in from above, bounces twice with squash/stretch, mini-bounces, then hops away
+        2 => {
+            let mut dy = 0.0f32;
+            let mut sx = 1.0f32;
+            let mut sy = 1.0f32;
+            let mut alpha = 1.0f32;
+
+            if elapsed < 0.60 {
+                let u = (elapsed / 0.60).clamp(0.0, 1.0);
+                if u < 0.40 {
+                    let t = u / 0.40;
+                    let e = t * t;
+                    dy = -size * 1.2 * (1.0 - e);
+                    sy = 1.15 - 0.15 * e;
+                    alpha = (t * 2.0).min(1.0);
+                } else if u < 0.55 {
+                    let t = (u - 0.40) / 0.15;
+                    dy = -size * 0.24 * (t * std::f32::consts::PI * 0.5).sin();
+                } else if u < 0.70 {
+                    let t = (u - 0.55) / 0.15;
+                    dy = -size * 0.24 * (1.0 - t);
+                    sx = 1.0 + 0.08 * t;
+                    sy = 1.0 - 0.08 * t;
+                } else if u < 0.84 {
+                    let t = (u - 0.70) / 0.14;
+                    dy = -size * 0.07 * (t * std::f32::consts::PI).sin();
+                    sx = 1.08 - 0.08 * t;
+                    sy = 0.92 + 0.08 * t;
+                }
+            } else if rem < 0.40 {
+                let u = 1.0 - (rem / 0.40).clamp(0.0, 1.0);
+                if u < 0.25 {
+                    let t = u / 0.25;
+                    dy = size * 0.09 * t;
+                    sx = 1.0 + 0.06 * t;
+                    sy = 1.0 - 0.07 * t;
+                } else {
+                    let t = (u - 0.25) / 0.75;
+                    dy = size * 0.09 * (1.0 - t) - size * 1.0 * (t * t);
+                    alpha = 1.0 - t;
+                }
+            } else {
+                let phase = ((elapsed - 0.60) * TAU / 1.9).sin().max(0.0);
+                dy = -7.0 * phase;
+            }
+            EmoteFxPose {
+                offset_x: 0.0,
+                offset_y: dy,
+                scale_x: sx,
+                scale_y: sy,
+                rotate_deg: 0.0,
+                opacity: alpha,
+                halo: None,
+            }
+        }
+        // v3: snaps into focus out of a bright overscaled flash, then breathes; expands out on exit
+        3 => {
+            let (sc, alpha, flash_a) = if elapsed < 0.32 {
+                let u = (elapsed / 0.32).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - u).powi(3);
+                (1.55 - 0.55 * ease, (u / 0.55).min(1.0), (1.0 - u) * 0.55)
+            } else if rem < 0.30 {
+                let u = 1.0 - (rem / 0.30).clamp(0.0, 1.0);
+                (1.0 + 0.30 * u, 1.0 - u, 0.25 * (1.0 - u))
+            } else {
+                let breathe = 1.0 + 0.04 * (0.5 + 0.5 * ((elapsed - 0.32) * TAU / 2.4).sin());
+                (breathe, 1.0, 0.16)
+            };
+            EmoteFxPose {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                scale_x: sc,
+                scale_y: sc,
+                rotate_deg: 0.0,
+                opacity: alpha,
+                halo: Some((0xFFFFFF, 0.56, flash_a)),
+            }
+        }
+        // v4: swings in from an anchor above the art (80deg -> -17deg -> 9deg -> 0), then pendulum sways
+        4 => {
+            let (rot, alpha_in) = if elapsed < 0.75 {
+                let u = (elapsed / 0.75).clamp(0.0, 1.0);
+                let a = (u / 0.22).min(1.0);
+                let deg = if u < 0.55 {
+                    let t = u / 0.55;
+                    80.0 - 97.0 * (1.0 - (1.0 - t).powi(2))
+                } else if u < 0.78 {
+                    let t = (u - 0.55) / 0.23;
+                    -17.0 + 26.0 * t
+                } else {
+                    let t = (u - 0.78) / 0.22;
+                    9.0 * (1.0 - t)
+                };
+                (deg, a)
+            } else {
+                ((((elapsed - 0.75) * TAU / 2.1).sin()) * 3.0, 1.0)
+            };
+            let (sc_out, a_out) = plain_out(0.35);
+            // Offset slightly around a top anchor (`pivot_r = 0.7 * size`) so it swings like a pendulum
+            let rad = rot.to_radians();
+            let pivot_r = size * 0.55;
+            let ox = -pivot_r * rad.sin();
+            let oy = pivot_r * (rad.cos() - 1.0);
+            EmoteFxPose {
+                offset_x: ox,
+                offset_y: oy,
+                scale_x: sc_out,
+                scale_y: sc_out,
+                rotate_deg: rot,
+                opacity: alpha_in * a_out,
+                halo: None,
+            }
+        }
+        // v5: lands soft, then double-beats like a heart with a warm golden glow
+        5 => {
+            let (sc, alpha_in, glow_a) = if elapsed < 0.30 {
+                let u = (elapsed / 0.30).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - u).powi(2);
+                (0.3 + 0.7 * ease, ease, 0.22 * ease)
+            } else {
+                let cycle = ((elapsed - 0.30) % 1.2) / 1.2;
+                let beat = if cycle < 0.10 {
+                    1.0 + 0.10 * (cycle / 0.10)
+                } else if cycle < 0.22 {
+                    1.10 - 0.09 * ((cycle - 0.10) / 0.12)
+                } else if cycle < 0.40 {
+                    1.01 + 0.07 * ((cycle - 0.22) / 0.18)
+                } else if cycle < 0.55 {
+                    1.08 - 0.08 * ((cycle - 0.40) / 0.15)
+                } else {
+                    1.0
+                };
+                (beat, 1.0, 0.22 + (beat - 1.0) * 1.4)
+            };
+            let (sc_out, a_out) = plain_out(0.35);
+            EmoteFxPose {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                scale_x: sc * sc_out,
+                scale_y: sc * sc_out,
+                rotate_deg: 0.0,
+                opacity: alpha_in * a_out,
+                halo: Some((0xFFE9A8, 0.54, glow_a * a_out)),
+            }
+        }
+        // v0: plain pop + gentle bob + shrink-fade
+        _ => {
+            let pop = pop_scale((elapsed / 0.25).clamp(0.0, 1.0));
+            let bob = ((elapsed * TAU / 1.4).sin()) * 4.0;
+            let fin = (elapsed / 0.12).clamp(0.0, 1.0);
+            let (sc_out, a_out) = plain_out(0.35);
+            EmoteFxPose {
+                offset_x: 0.0,
+                offset_y: bob,
+                scale_x: pop * sc_out,
+                scale_y: pop * sc_out,
+                rotate_deg: 0.0,
+                opacity: fin * a_out,
+                halo: None,
+            }
+        }
+    }
+}
 
 fn build_circle_path(
     center: Point<Pixels>,
@@ -101,20 +324,22 @@ impl OverlayView {
     #[allow(clippy::too_many_arguments)]
     fn render_wheel_layer(
         &mut self,
-        def: &WheelDef,
-        center: (f64, f64),
-        hovered: Option<usize>,
-        is_sub: bool,
-        dimmed: bool,
+        layer: &WheelLayerRender,
         colorblind: bool,
         show_labels: bool,
         open_scale: f32,
         open_alpha: f32,
-        assets_dir: &Path,
+        paths: &AppPaths,
         custom_pings: &[CustomSprayItem],
         custom_sprays: &[CustomSprayItem],
         custom_emotes: &[CustomSprayItem],
     ) -> impl IntoElement + use<> {
+        let def = &layer.def;
+        let center = layer.center;
+        let hovered = layer.hovered;
+        let is_sub = layer.is_sub;
+        let dimmed = layer.dimmed;
+
         let raw_size = def.size_px.clamp(300.0, 820.0);
         let eff_size = raw_size * open_scale;
         let half = eff_size * 0.5;
@@ -131,12 +356,10 @@ impl OverlayView {
             .count();
         let is_val_style = is_sub || (spray_slots > 0 && spray_slots * 2 >= n);
 
-        // Pre-rendered anti-aliased wheel base texture
         let base_tex = self
             .gfx
             .wheel_base(raw_size, def.dead_zone_ratio, n, is_val_style, dimmed);
 
-        // Optional hovered slice glow wedge texture
         let hot_idx = if dimmed { None } else { hovered };
         let hover_tex = hot_idx.map(|idx| {
             let tint = def
@@ -175,7 +398,7 @@ impl OverlayView {
             })
             .unwrap_or_else(|| fit_hub_label(&def.name));
 
-        let hub_icon_path = resolve_ping_texture(assets_dir, "generic_ping");
+        let hub_icon_path = resolve_ping_texture(&paths.assets_dir, "generic_ping");
         let hub_icon_sz = (40.0 * scale).clamp(24.0, 48.0);
 
         let mut container = div()
@@ -196,7 +419,6 @@ impl OverlayView {
             );
         }
 
-        // Authentic League center hub: top generic_ping icon, cyan title, bottom "BACK" next to RMB glyph
         container = container
             .child(
                 div()
@@ -249,8 +471,6 @@ impl OverlayView {
                     ),
             );
 
-        // Slice icons: crisp full-color PNGs at iconR = (innerR + outerR)/2 (no antique-gold filter)
-        // Idle: clean natural colors (90% opacity); Hovered: 100% opacity + 1.18x scale pop!
         let icon_ring_r = (inner_r + outer_r) * 0.5;
         let base_icon_sz = (48.0 * scale).clamp(32.0, 56.0);
 
@@ -267,7 +487,7 @@ impl OverlayView {
             let icon_path = resolve_slot_icon(
                 &slot.action,
                 colorblind,
-                assets_dir,
+                paths,
                 custom_pings,
                 custom_sprays,
                 custom_emotes,
@@ -278,7 +498,9 @@ impl OverlayView {
             let mut icon_wrap = div()
                 .absolute()
                 .left(px(cx_pos - icon_sz * 0.5))
-                .top(px(cy_pos - icon_sz * 0.5 - if show_labels { 7.0 * scale } else { 0.0 }))
+                .top(px(
+                    cy_pos - icon_sz * 0.5 - if show_labels { 7.0 * scale } else { 0.0 },
+                ))
                 .w(px(icon_sz))
                 .h(px(icon_sz))
                 .flex()
@@ -299,15 +521,11 @@ impl OverlayView {
                         .overflow_hidden()
                         .child(img(path).size_full().object_fit(ObjectFit::Cover));
                 } else {
-                    icon_wrap = icon_wrap.child(
-                        img(path)
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    );
+                    icon_wrap =
+                        icon_wrap.child(img(path).size_full().object_fit(ObjectFit::Contain));
                 }
             }
 
-            // Crisp VALORANT crimson indicator pill on SubWheel slots
             if is_sub_slot {
                 icon_wrap = icon_wrap.child(
                     div()
@@ -331,7 +549,6 @@ impl OverlayView {
 
             container = container.child(icon_wrap);
 
-            // Optional slice text label (OFF by default to stay 100% clean League-authentic)
             if show_labels {
                 let label = slot_display_name_with_customs(
                     &slot.action,
@@ -356,11 +573,7 @@ impl OverlayView {
                                 .rounded(px(4.0))
                                 .bg(rgba(0x0B131ACC))
                                 .text_size(px((10.5 * scale).clamp(9.0, 12.0)))
-                                .text_color(if hot {
-                                    rgb(0xFFFFFF)
-                                } else {
-                                    rgb(0xE2E8F0)
-                                })
+                                .text_color(if hot { rgb(0xFFFFFF) } else { rgb(0xE2E8F0) })
                                 .child(label),
                         ),
                 );
@@ -376,7 +589,6 @@ impl Render for OverlayView {
         let guard = self.shared.lock().unwrap();
         let disp_id = self.display.index;
 
-        // Track open transitions for crisp 120ms ease-out scale (0.85 -> 1.0) + fade-in
         let cur_sig = guard.nav.as_ref().and_then(|(nd, nav)| {
             if *nd == disp_id {
                 nav.layers
@@ -395,21 +607,19 @@ impl Render for OverlayView {
         let open_t = (self.opened_at.elapsed().as_secs_f32() / 0.12).clamp(0.0, 1.0);
         let ease_out = 1.0 - (1.0 - open_t).powi(3);
 
-        // Demand-driven VSync: only request next animation frame while animations/wheel are active (0% idle GPU!)
         if guard.has_active_animations(disp_id) || (self.last_open_sig.is_some() && open_t < 1.0) {
             window.request_animation_frame();
         }
 
         let now_ms = guard.now_ms();
         let mist_override = guard.config.spray.mist_color;
-        let assets_dir = guard.assets_dir.clone();
+        let paths = guard.paths.clone();
         let custom_pings = guard.config.custom_pings.clone();
         let custom_sprays = guard.config.custom_sprays.clone();
         let custom_emotes = guard.config.custom_emotes.clone();
         let colorblind = guard.config.colorblind_pings;
         let show_labels = guard.config.show_wheel_labels;
 
-        // Snapshot renderable state so we can release `guard` before mutably borrowing `self.gfx` / `self.anims`
         let sprays_snap: Vec<_> = guard
             .sprays
             .items()
@@ -434,31 +644,28 @@ impl Render for OverlayView {
             .as_ref()
             .filter(|t| t.display_id == disp_id)
             .cloned();
-        let wheel_layers: Vec<(WheelDef, (f64, f64), Option<usize>, bool, bool)> =
-            if let Some((nav_disp, nav)) = &guard.nav {
-                if *nav_disp == disp_id {
-                    let top_depth = nav.layers.len().saturating_sub(1);
-                    nav.layers
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(depth_idx, layer)| {
-                            guard.catalog.get(&layer.wheel_id).map(|def| {
-                                (
-                                    def.clone(),
-                                    layer.center,
-                                    layer.hovered_slice,
-                                    depth_idx > 0,
-                                    depth_idx < top_depth,
-                                )
-                            })
+        let wheel_layers: Vec<WheelLayerRender> = if let Some((nav_disp, nav)) = &guard.nav {
+            if *nav_disp == disp_id {
+                let top_depth = nav.layers.len().saturating_sub(1);
+                nav.layers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(depth_idx, layer)| {
+                        guard.catalog.get(&layer.wheel_id).map(|def| WheelLayerRender {
+                            def: def.clone(),
+                            center: layer.center,
+                            hovered: layer.hovered_slice,
+                            is_sub: depth_idx > 0,
+                            dimmed: depth_idx < top_depth,
                         })
-                        .collect()
-                } else {
-                    Vec::new()
-                }
+                    })
+                    .collect()
             } else {
                 Vec::new()
-            };
+            }
+        } else {
+            Vec::new()
+        };
         drop(guard);
 
         let mut root = div().size_full().bg(rgba(0x00000000)).relative();
@@ -469,7 +676,7 @@ impl Render for OverlayView {
             let age_ms = now_ms.saturating_sub(spray.created_ms);
             if age_ms < SPRAY_POP_ANIM_MS {
                 let mist_col = match mist_override {
-                    Some(0) => None, // disabled
+                    Some(0) => None,
                     Some(c) => Some(c),
                     None => Some(
                         builtin_spray_by_id(&spray.spray_id)
@@ -506,7 +713,7 @@ impl Render for OverlayView {
 
             let sz = spray.size_px * scale;
             let half = sz * 0.5;
-            let img_path = resolve_spray_anim_image(&assets_dir, &spray.spray_id, &custom_sprays);
+            let img_path = resolve_spray_anim_image(&paths, &spray.spray_id, &custom_sprays);
 
             let spray_img = if let Some(anim) = self.anims.get_or_load(&img_path) {
                 if let Some(frame_img) = anim.frame_at(age_ms, true) {
@@ -540,31 +747,40 @@ impl Render for OverlayView {
                                 let c = point(bounds.origin.x + px(x), bounds.origin.y + px(y));
                                 let ease = 1.0 - (1.0 - t).powi(3);
                                 let fade = (1.0 - t).powf(1.5);
-                                // Outer colored aerosol cloud puff
-                                if let Some(cloud) = build_circle_path(c, sz * (0.28 + 0.46 * ease), None) {
+                                if let Some(cloud) =
+                                    build_circle_path(c, sz * (0.28 + 0.46 * ease), None)
+                                {
                                     window.paint_path(cloud, rgba_with_alpha(col, 0.28 * fade));
                                 }
-                                // Brief bright stencil impact flash
                                 if t < 0.35 {
                                     let ft = 1.0 - (t / 0.35);
-                                    if let Some(flash) = build_circle_path(c, sz * (0.18 + 0.26 * t), None) {
-                                        window.paint_path(flash, rgba_with_alpha(0xECE8E1, 0.38 * ft));
+                                    if let Some(flash) =
+                                        build_circle_path(c, sz * (0.18 + 0.26 * t), None)
+                                    {
+                                        window.paint_path(
+                                            flash,
+                                            rgba_with_alpha(0xECE8E1, 0.38 * ft),
+                                        );
                                     }
                                 }
-                                // 12 crisp VALORANT aerosol paint droplets bursting outward
                                 for k in 0..12u64 {
-                                    let hash = (seed.wrapping_mul(2654435761) ^ k.wrapping_mul(40503)) & 0xFFFF;
-                                    let ang = (k as f32 / 12.0) * TAU + ((hash % 37) as f32 * 0.015);
+                                    let hash = (seed.wrapping_mul(2654435761)
+                                        ^ k.wrapping_mul(40503))
+                                        & 0xFFFF;
+                                    let ang =
+                                        (k as f32 / 12.0) * TAU + ((hash % 37) as f32 * 0.015);
                                     let dist_mul = 0.38 + ((hash >> 5) % 40) as f32 * 0.011;
                                     let dist = sz * dist_mul * ease;
-                                    let dot_r = (3.5 + ((hash >> 11) % 5) as f32) * (1.0 - 0.55 * t);
+                                    let dot_r =
+                                        (3.5 + ((hash >> 11) % 5) as f32) * (1.0 - 0.55 * t);
                                     let dc = point(
                                         c.x + px(dist * ang.cos()),
                                         c.y + px(dist * ang.sin()),
                                     );
                                     if let Some(dot) = build_circle_path(dc, dot_r, None) {
                                         let dot_col = if k % 3 == 0 { 0xECE8E1 } else { col };
-                                        window.paint_path(dot, rgba_with_alpha(dot_col, 0.72 * fade));
+                                        window
+                                            .paint_path(dot, rgba_with_alpha(dot_col, 0.72 * fade));
                                     }
                                 }
                             }
@@ -575,7 +791,7 @@ impl Render for OverlayView {
             );
         }
 
-        // 2. Active Animated Pings (GPU shockwave rings + overshoot pop + bob + All-In dual clash + keepLastPing)
+        // 2. Active Animated Pings
         if !pings_for_disp.is_empty() {
             let rings_data: Vec<(f32, f32, u32, f32, f32, f32, bool)> = pings_for_disp
                 .iter()
@@ -612,9 +828,7 @@ impl Render for OverlayView {
                                         let u = rt / 0.68;
                                         let r = size_px * (0.25 + 1.15 * u);
                                         let a = (1.0 - u).powf(1.4) * 0.85 * fade_out;
-                                        if let Some(ring) =
-                                            build_circle_path(c, r, Some(px(2.6)))
-                                        {
+                                        if let Some(ring) = build_circle_path(c, r, Some(px(2.6))) {
                                             window.paint_path(ring, rgba_with_alpha(col, a));
                                         }
                                     }
@@ -696,13 +910,15 @@ impl Render for OverlayView {
             }
         }
 
-        // 3. Active Animated Emotes (plays multi-frame animated WebP/GIF natively!)
+        // 3. Active Animated Emotes (baked WebP/GIF + 6 clean custom emoteFx variants v0..v5)
+        let mut emote_halos: Vec<(f32, f32, f32, u32, f32)> = Vec::new();
         for em in &emotes_for_disp {
             let elapsed_ms = em.created_at.elapsed().as_millis() as u64;
             let elapsed = elapsed_ms as f32 / 1000.0;
-            let pop = pop_scale((elapsed / 0.28).clamp(0.0, 1.0));
-            let bob = ((elapsed * TAU / 1.8).sin()) * 4.0;
-            let fade = {
+            let animated = self.anims.get_or_load(&em.img_path);
+            let is_baked_anim = animated.is_some();
+
+            if let Some(anim) = animated {
                 let rem = (em.duration_s - elapsed).max(0.0);
                 let fin = (elapsed / 0.14).clamp(0.0, 1.0);
                 let fout = if rem < 0.4 {
@@ -710,37 +926,88 @@ impl Render for OverlayView {
                 } else {
                     1.0
                 };
-                fin * fout
-            };
-            let animated = self.anims.get_or_load(&em.img_path);
-            let is_baked_anim = animated.is_some();
-            // League baked WebP sheets include 1.25x canvas padding around 256px art
-            let sz = em.size_px * if is_baked_anim { 1.25 } else { pop };
-            let half = sz * 0.5;
-
-            let emote_img = if let Some(anim) = animated {
-                if let Some(frame_img) = anim.frame_at(elapsed_ms, false) {
+                let sz = em.size_px * 1.25;
+                let half = sz * 0.5;
+                let emote_img = if let Some(frame_img) = anim.frame_at(elapsed_ms, false) {
                     img(frame_img).size_full().object_fit(ObjectFit::Contain)
                 } else {
-                    img(em.img_path.clone()).size_full().object_fit(ObjectFit::Contain)
-                }
+                    img(em.img_path.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                };
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(em.x - half))
+                        .top(px(em.y - sz * 0.50 - half))
+                        .w(px(sz))
+                        .h(px(sz))
+                        .opacity((fin * fout).clamp(0.0, 1.0))
+                        .child(emote_img),
+                );
             } else {
-                img(em.img_path.clone()).size_full().object_fit(ObjectFit::Contain)
-            };
+                let pose = eval_emote_fx(em.fx, elapsed, em.duration_s, em.size_px);
+                let needs_rot = !is_baked_anim && pose.rotate_deg.abs() > 0.5;
+                let pad_mul = if needs_rot { 1.42 } else { 1.0 };
+                let w = em.size_px * pose.scale_x * pad_mul;
+                let h = em.size_px * pose.scale_y * pad_mul;
+                let cx_pt = em.x + pose.offset_x;
+                let cy_pt = em.y - em.size_px * 0.50 + pose.offset_y;
 
+                if let Some((col, r_mul, a)) = pose.halo
+                    && a > 0.01
+                {
+                    emote_halos.push((cx_pt, cy_pt, em.size_px * r_mul * pose.scale_x, col, a));
+                }
+
+                let emote_img = if needs_rot {
+                    if let Some(rot_img) = self.anims.rotated_static(&em.img_path, pose.rotate_deg)
+                    {
+                        img(rot_img).size_full().object_fit(ObjectFit::Contain)
+                    } else {
+                        img(em.img_path.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                    }
+                } else {
+                    img(em.img_path.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                };
+
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(cx_pt - w * 0.5))
+                        .top(px(cy_pt - h * 0.5))
+                        .w(px(w))
+                        .h(px(h))
+                        .opacity(pose.opacity.clamp(0.0, 1.0))
+                        .child(emote_img),
+                );
+            }
+        }
+
+        if !emote_halos.is_empty() {
             root = root.child(
-                div()
-                    .absolute()
-                    .left(px(em.x - half))
-                    .top(px(em.y - sz * 0.50 - half + if is_baked_anim { 0.0 } else { bob }))
-                    .w(px(sz))
-                    .h(px(sz))
-                    .opacity(fade)
-                    .child(emote_img),
+                div().absolute().inset_0().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            for &(x, y, r, col, a) in &emote_halos {
+                                let c = point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+                                if let Some(circle) = build_circle_path(c, r, None) {
+                                    window.paint_path(circle, rgba_with_alpha(col, a));
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
             );
         }
 
-        // 4. Floating Status Toast (bottom-right macOS frosted notification pill)
+        // 4. Floating Status Toast
         if let Some(toast) = toast_snap {
             let elapsed_ms = toast.created_at.elapsed().as_millis() as f32;
             let dur_ms = toast.duration_ms as f32;
@@ -748,7 +1015,7 @@ impl Render for OverlayView {
             let fout = ((dur_ms - elapsed_ms) / 260.0).clamp(0.0, 1.0);
             let alpha = fin * fout;
             let slide_y = (1.0 - fin) * 16.0;
-            let logo = resolve_ping_texture(&assets_dir, "generic_ping");
+            let logo = resolve_ping_texture(&paths.assets_dir, "generic_ping");
 
             root = root.child(
                 div()
@@ -802,24 +1069,20 @@ impl Render for OverlayView {
             );
         }
 
-        // 5. Active Wheel & Nested Level-2 Sub-Wheel (top-most layer)
-        for (def, center, hovered, is_sub, dimmed) in wheel_layers {
-            let (sc, al) = if dimmed {
+        // 5. Active Wheel & Nested Level-2 Sub-Wheel
+        for layer in &wheel_layers {
+            let (sc, al) = if layer.dimmed {
                 (1.0, 1.0)
             } else {
                 (0.86 + 0.14 * ease_out, ease_out)
             };
             let el = self.render_wheel_layer(
-                &def,
-                center,
-                hovered,
-                is_sub,
-                dimmed,
+                layer,
                 colorblind,
                 show_labels,
                 sc,
                 al,
-                &assets_dir,
+                &paths,
                 &custom_pings,
                 &custom_sprays,
                 &custom_emotes,

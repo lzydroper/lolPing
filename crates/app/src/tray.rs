@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::thread;
 
+use lolping_win_hook::{TRAY_WINDOW_CLASS, WM_TRAY_ACTIVATE_SETTINGS};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -11,9 +12,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, LoadImageW, PostMessageW,
-    RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-    HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING,
-    MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP,
+    RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP,
     WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
@@ -44,6 +45,14 @@ unsafe extern "system" fn tray_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_TRAY_ACTIVATE_SETTINGS => {
+            TRAY_TX.with(|c| {
+                if let Some(tx) = c.borrow().as_ref() {
+                    let _ = tx.send(TrayCommand::OpenSettings);
+                }
+            });
+            LRESULT(0)
+        }
         WM_TRAY_CALLBACK => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
@@ -113,7 +122,11 @@ impl TrayHandle {
             .spawn(move || unsafe {
                 TRAY_TX.with(|c| *c.borrow_mut() = Some(tx));
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
-                let cls_name = w!("LolPingRustTrayWindow");
+                let cls_wide: Vec<u16> = TRAY_WINDOW_CLASS
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let cls_name = PCWSTR(cls_wide.as_ptr());
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(tray_wnd_proc),
                     hInstance: hinst.into(),
@@ -139,23 +152,28 @@ impl TrayHandle {
                     return;
                 };
 
-                let hicon: HICON = icon_path
-                    .and_then(|p| {
-                        let wide: Vec<u16> = p
-                            .to_string_lossy()
-                            .encode_utf16()
-                            .chain(std::iter::once(0))
-                            .collect();
-                        LoadImageW(
-                            None,
-                            PCWSTR(wide.as_ptr()),
-                            IMAGE_ICON,
-                            0,
-                            0,
-                            LR_LOADFROMFILE | LR_DEFAULTSIZE,
-                        )
-                        .ok()
-                        .map(|h| HICON(h.0))
+                // Prefer the embedded Win32 icon resource (ID 1 from winresource in build.rs)
+                // so the portable package never requires an external build/icon.ico on disk.
+                let embedded_icon = LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::dangling::<u16>())).ok();
+                let hicon: HICON = embedded_icon
+                    .or_else(|| {
+                        icon_path.and_then(|p| {
+                            let wide: Vec<u16> = p
+                                .to_string_lossy()
+                                .encode_utf16()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            LoadImageW(
+                                None,
+                                PCWSTR(wide.as_ptr()),
+                                IMAGE_ICON,
+                                0,
+                                0,
+                                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                            )
+                            .ok()
+                            .map(|h| HICON(h.0))
+                        })
                     })
                     .unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
 
@@ -168,7 +186,7 @@ impl TrayHandle {
                     hIcon: hicon,
                     ..Default::default()
                 };
-                let tip: Vec<u16> = "lolPing (Rust + GPUI Kit)".encode_utf16().collect();
+                let tip: Vec<u16> = "lolPing".encode_utf16().collect();
                 for (dst, &src) in nid.szTip.iter_mut().zip(tip.iter()) {
                     *dst = src;
                 }

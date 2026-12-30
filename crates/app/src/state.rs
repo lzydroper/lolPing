@@ -8,14 +8,17 @@ use lolping_core::catalog::{
     builtin_spray_by_id, emote_by_slug, ping_by_id, FALLBACK_TEXTURE, SPRAY_ERASE_SOUND,
     SPRAY_SOUND, TICK_SOUND,
 };
-use lolping_core::config::{AppConfig, CustomSprayItem};
+use lolping_core::config::{AppConfig, CustomSprayItem, EMOTE_FX_COUNT};
 use lolping_core::input_sm::{InputConfig, SmAction};
+use lolping_core::paths::AppPaths;
 use lolping_core::spray::SprayQueue;
 use lolping_core::wheel::{NavEvent, SlotAction, WheelCatalog, WheelCommand, WheelNavigator};
 use lolping_win_hook::{
     park_overlay_window, query_displays, raise_overlay_topmost, unpark_overlay_window, DisplayInfo,
     HookHandle, HookLatencyStats,
 };
+
+use crate::logging;
 
 pub const MAX_ACTIVE_PINGS: usize = 60;
 pub const MAX_ACTIVE_EMOTES: usize = 12;
@@ -54,24 +57,17 @@ pub struct ActiveEmote {
     pub size_px: f32,
     pub duration_s: f32,
     pub img_path: PathBuf,
+    /// Signature custom emote animation variant (`0..=5`; `0` for plain/baked WebP).
+    pub fx: u8,
     pub created_at: Instant,
 }
 
-pub fn find_assets_dir() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let direct = cwd.join("assets");
-    if direct.is_dir() {
-        return direct;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("assets");
-            if candidate.is_dir() {
-                return candidate;
-            }
-        }
-    }
-    direct
+/// Result of reconciling live Windows displays against the app's tracked display set.
+#[derive(Debug, Default)]
+pub struct DisplaySyncDiff {
+    pub changed: bool,
+    pub added: Vec<DisplayInfo>,
+    pub removed: Vec<u32>,
 }
 
 pub fn resolve_ping_texture(assets_dir: &Path, name: &str) -> PathBuf {
@@ -86,78 +82,78 @@ pub fn resolve_ping_texture(assets_dir: &Path, name: &str) -> PathBuf {
 }
 
 pub fn resolve_ping_image(
-    assets_dir: &Path,
+    paths: &AppPaths,
     ping_id: &str,
     colorblind: bool,
     custom_pings: &[CustomSprayItem],
 ) -> PathBuf {
     if let Some(c) = custom_pings.iter().find(|p| p.id == ping_id) {
-        let p = PathBuf::from(&c.file_path);
+        let p = paths.resolve_custom_path(&c.file_path);
         if p.exists() {
             return p;
         }
     }
     if let Some(def) = ping_by_id(ping_id) {
-        return resolve_ping_texture(assets_dir, def.look(colorblind).icon);
+        return resolve_ping_texture(&paths.assets_dir, def.look(colorblind).icon);
     }
-    resolve_ping_texture(assets_dir, FALLBACK_TEXTURE)
+    resolve_ping_texture(&paths.assets_dir, FALLBACK_TEXTURE)
 }
 
 pub fn resolve_emote_image(
-    assets_dir: &Path,
+    paths: &AppPaths,
     slug: &str,
     custom_emotes: &[CustomSprayItem],
 ) -> PathBuf {
     if let Some(c) = custom_emotes.iter().find(|e| e.id == slug) {
-        let p = PathBuf::from(&c.file_path);
+        let p = paths.resolve_custom_path(&c.file_path);
         if p.exists() {
             return p;
         }
     }
-    let png = assets_dir.join("emotes").join(format!("{slug}.png"));
+    let png = paths.assets_dir.join("emotes").join(format!("{slug}.png"));
     if png.exists() {
         return png;
     }
-    let webp = assets_dir.join("emotes").join(format!("{slug}.webp"));
+    let webp = paths.assets_dir.join("emotes").join(format!("{slug}.webp"));
     if webp.exists() {
         return webp;
     }
-    resolve_ping_texture(assets_dir, FALLBACK_TEXTURE)
+    resolve_ping_texture(&paths.assets_dir, FALLBACK_TEXTURE)
 }
 
 /// Prefers the baked animated `.webp` for on-screen emote playback, falling back to `.png`.
 pub fn resolve_emote_anim_image(
-    assets_dir: &Path,
+    paths: &AppPaths,
     slug: &str,
     custom_emotes: &[CustomSprayItem],
 ) -> PathBuf {
     if let Some(c) = custom_emotes.iter().find(|e| e.id == slug) {
-        let p = PathBuf::from(&c.file_path);
+        let p = paths.resolve_custom_path(&c.file_path);
         if p.exists() {
             return p;
         }
     }
-    let webp = assets_dir.join("emotes").join(format!("{slug}.webp"));
+    let webp = paths.assets_dir.join("emotes").join(format!("{slug}.webp"));
     if webp.exists() {
         return webp;
     }
-    resolve_emote_image(assets_dir, slug, custom_emotes)
+    resolve_emote_image(paths, slug, custom_emotes)
 }
 
 /// Prefers animated `.gif` for on-screen VALORANT spray playback when bundled, falling back to `.png`.
 pub fn resolve_spray_anim_image(
-    assets_dir: &Path,
+    paths: &AppPaths,
     spray_id: &str,
     custom_sprays: &[CustomSprayItem],
 ) -> PathBuf {
     if let Some(c) = custom_sprays.iter().find(|s| s.id == spray_id) {
-        let p = PathBuf::from(&c.file_path);
+        let p = paths.resolve_custom_path(&c.file_path);
         if p.exists() {
             return p;
         }
     }
     if let Some(b) = builtin_spray_by_id(spray_id) {
-        let png = assets_dir.join(b.asset_rel);
+        let png = paths.assets_dir.join(b.asset_rel);
         let gif = png.with_extension("gif");
         if gif.exists() {
             return gif;
@@ -166,37 +162,40 @@ pub fn resolve_spray_anim_image(
             return png;
         }
     }
-    resolve_spray_image(assets_dir, spray_id, custom_sprays)
+    resolve_spray_image(paths, spray_id, custom_sprays)
 }
 
 pub fn resolve_spray_image(
-    assets_dir: &Path,
+    paths: &AppPaths,
     spray_id: &str,
     custom_sprays: &[CustomSprayItem],
 ) -> PathBuf {
     if let Some(c) = custom_sprays.iter().find(|s| s.id == spray_id) {
-        let p = PathBuf::from(&c.file_path);
+        let p = paths.resolve_custom_path(&c.file_path);
         if p.exists() {
             return p;
         }
     }
     if let Some(b) = builtin_spray_by_id(spray_id) {
-        let p = assets_dir.join(b.asset_rel);
+        let p = paths.assets_dir.join(b.asset_rel);
         if p.exists() {
             return p;
         }
     }
-    let fallback = assets_dir.join("sprays").join("val_revive_jett.png");
+    let fallback = paths
+        .assets_dir
+        .join("sprays")
+        .join("val_revive_jett.png");
     if fallback.exists() {
         return fallback;
     }
-    resolve_ping_texture(assets_dir, "png_enemymissing_128x128")
+    resolve_ping_texture(&paths.assets_dir, "png_enemymissing_128x128")
 }
 
 pub fn resolve_slot_icon(
     action: &SlotAction,
     colorblind: bool,
-    assets_dir: &Path,
+    paths: &AppPaths,
     custom_pings: &[CustomSprayItem],
     custom_sprays: &[CustomSprayItem],
     custom_emotes: &[CustomSprayItem],
@@ -204,18 +203,18 @@ pub fn resolve_slot_icon(
     match action {
         SlotAction::Empty => None,
         SlotAction::Ping { ping_id } => {
-            Some(resolve_ping_image(assets_dir, ping_id, colorblind, custom_pings))
+            Some(resolve_ping_image(paths, ping_id, colorblind, custom_pings))
         }
         SlotAction::Emote { emote_ref } => {
-            Some(resolve_emote_image(assets_dir, emote_ref, custom_emotes))
+            Some(resolve_emote_image(paths, emote_ref, custom_emotes))
         }
         SlotAction::Spray { spray_id } => {
-            Some(resolve_spray_image(assets_dir, spray_id, custom_sprays))
+            Some(resolve_spray_image(paths, spray_id, custom_sprays))
         }
         SlotAction::Command { .. } => {
-            Some(resolve_ping_texture(assets_dir, "pingwheel_visionclearedrender"))
+            Some(resolve_ping_texture(&paths.assets_dir, "pingwheel_visionclearedrender"))
         }
-        SlotAction::SubWheel { .. } => Some(resolve_ping_texture(assets_dir, "generic_ping")),
+        SlotAction::SubWheel { .. } => Some(resolve_ping_texture(&paths.assets_dir, "generic_ping")),
     }
 }
 
@@ -230,10 +229,10 @@ pub fn slot_display_name_with_customs(
     custom_sprays: &[CustomSprayItem],
     custom_emotes: &[CustomSprayItem],
 ) -> String {
-    if let Some(lbl) = custom_label {
-        if !lbl.trim().is_empty() {
-            return lbl.to_string();
-        }
+    if let Some(lbl) = custom_label
+        && !lbl.trim().is_empty()
+    {
+        return lbl.to_string();
     }
     match action {
         SlotAction::Empty => "空槽位".into(),
@@ -265,6 +264,7 @@ pub fn slot_display_name_with_customs(
 }
 
 pub struct AppState {
+    pub paths: AppPaths,
     pub config: AppConfig,
     pub config_path: PathBuf,
     pub catalog: WheelCatalog,
@@ -290,25 +290,28 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(displays: Vec<DisplayInfo>) -> Self {
-        let config_path = AppConfig::default_path();
+    pub fn new(displays: Vec<DisplayInfo>, paths: AppPaths) -> Self {
+        let config_path = paths.config_path.clone();
         let (config, config_notice) = AppConfig::load_or_default(&config_path);
         let catalog = config.catalog();
-        let assets_dir = find_assets_dir();
+        let assets_dir = paths.assets_dir.clone();
 
         let mut sound_bank = SoundBank::open_default();
+        // Fast WAVs (~0.3s) load synchronously so pings/sprays are instant from frame 0;
+        // 44 Ogg Opus emotes warm up in parallel on background workers (cuts cold start from ~24s to ~2.5s!).
         let loaded_sounds = sound_bank.load_dir(&assets_dir.join("sounds"), "sound:");
-        let loaded_emotes = sound_bank.load_dir(&assets_dir.join("emotes"), "emote:");
-        println!(
-            "[Audio] Ready={} | Loaded {} ping sounds + {} emote sounds from {}",
+        let queued_emotes = sound_bank.load_dir_background(&assets_dir.join("emotes"), "emote:");
+        logging::log_info(&format!(
+            "[Audio] Ready={} | Loaded {} ping WAVs + queued {} emote Opus clips (parallel warmup) from {}",
             sound_bank.is_ready(),
             loaded_sounds,
-            loaded_emotes,
+            queued_emotes,
             assets_dir.display()
-        );
+        ));
 
         Self {
             enabled: config.enabled_on_start,
+            paths,
             config,
             config_path,
             catalog,
@@ -361,7 +364,119 @@ impl AppState {
         }
         match self.config.save_atomic(&self.config_path) {
             Ok(()) => self.config_notice = None,
-            Err(e) => self.config_notice = Some(format!("保存配置失败: {e}")),
+            Err(e) => {
+                logging::log_warn(&format!("[Config] save failed: {e}"));
+                self.config_notice = Some(format!("保存配置失败: {e}"));
+            }
+        }
+    }
+
+    /// Copies a user-selected image into `<data_dir>/custom/<category>/` and registers it with a
+    /// portable relative path so moving the portable folder never breaks custom assets.
+    pub fn import_custom_image(
+        &mut self,
+        category: &str,
+        source_file: &Path,
+    ) -> Result<String, String> {
+        let stem = source_file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("自定义素材")
+            .to_string();
+        let next_num = match category {
+            "pings" => self.config.custom_pings.len() + 1,
+            "sprays" => self.config.custom_sprays.len() + 1,
+            "emotes" => self.config.custom_emotes.len() + 1,
+            _ => return Err(format!("不支持的分类: {category}")),
+        };
+        let prefix = match category {
+            "pings" => "custom_ping",
+            "sprays" => "custom_spray",
+            _ => "custom_emote",
+        };
+        let mut num = next_num;
+        let id = loop {
+            let candidate = format!("{prefix}_{num}");
+            let taken = match category {
+                "pings" => self.config.custom_pings.iter().any(|i| i.id == candidate),
+                "sprays" => self.config.custom_sprays.iter().any(|i| i.id == candidate),
+                _ => self.config.custom_emotes.iter().any(|i| i.id == candidate),
+            };
+            if !taken {
+                break candidate;
+            }
+            num += 1;
+        };
+
+        let rel_path = self.paths.store_custom_asset(category, &id, source_file)?;
+        let item = CustomSprayItem {
+            id: id.clone(),
+            name: stem,
+            file_path: rel_path,
+            sound: None,
+            fx: None,
+        };
+        match category {
+            "pings" => self.config.custom_pings.push(item),
+            "sprays" => self.config.custom_sprays.push(item),
+            _ => self.config.custom_emotes.push(item),
+        }
+        self.apply_config_change();
+        Ok(id)
+    }
+
+    /// Copies a custom `.wav/.mp3/.ogg/.flac` clip into `<data_dir>/custom/sounds/`, pre-decodes it,
+    /// and binds it to the specified custom item (`pings` | `sprays` | `emotes`).
+    pub fn bind_custom_sound_file(
+        &mut self,
+        category: &str,
+        item_id: &str,
+        source_file: &Path,
+    ) -> Result<(), String> {
+        let rel = self
+            .paths
+            .store_custom_asset("sounds", &format!("{item_id}_snd"), source_file)?;
+        let abs = self.paths.resolve_custom_path(&rel);
+        let key = format!("file:{}", abs.to_string_lossy());
+        self.sound_bank
+            .load_file(&key, &abs)
+            .map_err(|e| format!("无法解码该音频文件: {e}"))?;
+        let spec = format!("file:{rel}");
+        self.set_custom_item_sound(category, item_id, Some(spec));
+        Ok(())
+    }
+
+    pub fn set_custom_item_sound(
+        &mut self,
+        category: &str,
+        item_id: &str,
+        sound: Option<String>,
+    ) {
+        let list = match category {
+            "pings" => &mut self.config.custom_pings,
+            "sprays" => &mut self.config.custom_sprays,
+            "emotes" => &mut self.config.custom_emotes,
+            _ => return,
+        };
+        if let Some(item) = list.iter_mut().find(|i| i.id == item_id) {
+            item.sound = sound;
+            self.apply_config_change();
+        }
+    }
+
+    pub fn set_custom_emote_fx(&mut self, item_id: &str, fx: u8) {
+        if let Some(item) = self
+            .config
+            .custom_emotes
+            .iter_mut()
+            .find(|i| i.id == item_id)
+        {
+            item.fx = if fx == 0 || fx >= EMOTE_FX_COUNT {
+                None
+            } else {
+                Some(fx)
+            };
+            self.apply_config_change();
         }
     }
 
@@ -392,13 +507,46 @@ impl AppState {
         });
     }
 
-    /// Re-queries Windows monitors and updates overlay bounds if display metrics or DPI changed.
-    pub fn sync_displays_if_changed(&mut self) -> bool {
+    /// Re-queries Windows monitors, updates existing overlay bounds on resolution/DPI change,
+    /// and reports newly connected (`added`) or disconnected (`removed`) monitor IDs for dynamic
+    /// `OverlayView` window creation/destruction in `main.rs`.
+    pub fn sync_displays_diff(&mut self) -> DisplaySyncDiff {
         let fresh = query_displays();
         if fresh.is_empty() || fresh == self.displays {
-            return false;
+            return DisplaySyncDiff::default();
         }
+
+        let old_ids: HashSet<u32> = self.displays.iter().map(|d| d.index).collect();
+        let new_ids: HashSet<u32> = fresh.iter().map(|d| d.index).collect();
+
+        let added: Vec<DisplayInfo> = fresh
+            .iter()
+            .filter(|d| !old_ids.contains(&d.index))
+            .cloned()
+            .collect();
+        let removed: Vec<u32> = old_ids.difference(&new_ids).copied().collect();
+
+        for &rid in &removed {
+            self.overlay_hwnds.remove(&rid);
+            self.idle_since.remove(&rid);
+            self.parked_displays.remove(&rid);
+            if self.nav.as_ref().is_some_and(|(d, _)| *d == rid) {
+                self.nav = None;
+            }
+            self.active_pings.retain(|p| p.display_id != rid);
+            self.active_emotes.retain(|e| e.display_id != rid);
+            if self
+                .active_toast
+                .as_ref()
+                .is_some_and(|t| t.display_id == rid)
+            {
+                self.active_toast = None;
+            }
+        }
+
         self.displays = fresh;
+
+        // Sync bounds for existing displays whose resolution/position/DPI changed
         for disp in &self.displays {
             if let Some(&hwnd) = self.overlay_hwnds.get(&disp.index) {
                 if self.parked_displays.contains(&disp.index) {
@@ -408,7 +556,21 @@ impl AppState {
                 }
             }
         }
-        true
+
+        if !added.is_empty() || !removed.is_empty() {
+            logging::log_info(&format!(
+                "[Displays] Hot-plug detected: added={} removed={} total={}",
+                added.len(),
+                removed.len(),
+                self.displays.len()
+            ));
+        }
+
+        DisplaySyncDiff {
+            changed: true,
+            added,
+            removed,
+        }
     }
 
     pub fn display_at_phys(&self, px_x: i32, px_y: i32) -> &DisplayInfo {
@@ -444,14 +606,50 @@ impl AppState {
         let _ = self.sound_bank.play(key, vol);
     }
 
+    /// Plays a custom asset's bound sound (`"file:..."`, `"sound:..."`, `"emote:..."`, `"none"`, or
+    /// short built-in sound stem), falling back to `fallback_key`.
+    pub fn play_custom_or_builtin_sound(
+        &self,
+        sound_spec: Option<&str>,
+        fallback_key: &str,
+        scale: f32,
+    ) {
+        if self.config.muted {
+            return;
+        }
+        let vol = (self.config.volume * scale).clamp(0.0, 1.0);
+        if let Some(spec) = sound_spec {
+            let s = spec.trim();
+            if s.eq_ignore_ascii_case("none") {
+                return;
+            }
+            if let Some(file_path) = self.paths.resolve_custom_sound_path(s)
+                && self.sound_bank.play_file(&file_path, vol)
+            {
+                return;
+            }
+            let key = if s.contains(':') {
+                s.to_string()
+            } else {
+                format!("sound:{s}")
+            };
+            if self.sound_bank.play(&key, vol) {
+                return;
+            }
+        }
+        if !fallback_key.is_empty() {
+            let _ = self.sound_bank.play(fallback_key, vol);
+        }
+    }
+
     pub fn ensure_overlay_visible(&mut self, display_id: u32) {
         self.idle_since.remove(&display_id);
         if let Some(&hwnd) = self.overlay_hwnds.get(&display_id) {
-            if self.parked_displays.remove(&display_id) {
-                if let Some(disp) = self.display_by_id(display_id) {
-                    unpark_overlay_window(hwnd, disp);
-                    return;
-                }
+            if self.parked_displays.remove(&display_id)
+                && let Some(disp) = self.display_by_id(display_id)
+            {
+                unpark_overlay_window(hwnd, disp);
+                return;
             }
             raise_overlay_topmost(hwnd);
         }
@@ -507,7 +705,7 @@ impl AppState {
                 return true;
             }
             // Keep VSync alive for animated GIF sprays
-            let p = resolve_spray_anim_image(&self.assets_dir, &s.spray_id, &self.config.custom_sprays);
+            let p = resolve_spray_anim_image(&self.paths, &s.spray_id, &self.config.custom_sprays);
             p.extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"))
@@ -543,11 +741,11 @@ impl AppState {
             dirty = true;
         }
 
-        if let Some(t) = &self.active_toast {
-            if t.created_at.elapsed().as_millis() as u64 >= t.duration_ms {
-                self.active_toast = None;
-                dirty = true;
-            }
+        if let Some(t) = &self.active_toast
+            && t.created_at.elapsed().as_millis() as u64 >= t.duration_ms
+        {
+            self.active_toast = None;
+            dirty = true;
         }
 
         if !self.sprays.tick(now).is_empty() {
@@ -560,13 +758,12 @@ impl AppState {
             if self.is_display_empty(disp_id) {
                 if !self.parked_displays.contains(&disp_id) {
                     let since = *self.idle_since.entry(disp_id).or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_millis(IDLE_PARK_MS) {
-                        if let (Some(&hwnd), Some(disp)) =
+                    if since.elapsed() >= Duration::from_millis(IDLE_PARK_MS)
+                        && let (Some(&hwnd), Some(disp)) =
                             (self.overlay_hwnds.get(&disp_id), self.display_by_id(disp_id))
-                        {
-                            park_overlay_window(hwnd, disp, &self.displays);
-                            self.parked_displays.insert(disp_id);
-                        }
+                    {
+                        park_overlay_window(hwnd, disp, &self.displays);
+                        self.parked_displays.insert(disp_id);
                     }
                 }
             } else {
@@ -601,10 +798,10 @@ impl AppState {
                 }
                 NavEvent::SubWheelOpened { wheel_id, center } => {
                     let clamped = self.clamp_subwheel_center(center, display_id);
-                    if let Some((_, nav)) = self.nav.as_mut() {
-                        if let Some(top) = nav.layers.last_mut() {
-                            top.center = clamped;
-                        }
+                    if let Some((_, nav)) = self.nav.as_mut()
+                        && let Some(top) = nav.layers.last_mut()
+                    {
+                        top.center = clamped;
                     }
                     if self.config.tick_sound {
                         self.play_sound(&format!("sound:{TICK_SOUND}"), 0.72);
@@ -620,7 +817,6 @@ impl AppState {
         let now = self.now_ms();
         match action {
             SmAction::WheelOpen { wheel_id, x, y } => {
-                self.sync_displays_if_changed();
                 let disp = self.display_at_phys(x, y).clone();
                 self.ensure_overlay_visible(disp.index);
                 let pt = Self::phys_to_local(&disp, x, y);
@@ -629,30 +825,30 @@ impl AppState {
                 self.last_event = format!("打开轮盘 [{}] @ ({:.0}, {:.0})", wheel_id.0, pt.0, pt.1);
             }
             SmAction::WheelMove { x, y } => {
-                if let Some((disp_id, _)) = self.nav {
-                    if let Some(disp) = self.display_by_id(disp_id).cloned() {
-                        let pt = Self::phys_to_local(&disp, x, y);
-                        self.last_cursor = pt;
-                        let evs = if let Some((_, nav)) = self.nav.as_mut() {
-                            nav.on_move(pt, now, &self.catalog)
-                        } else {
-                            Vec::new()
-                        };
-                        self.handle_nav_events(disp_id, evs);
-                    }
+                if let Some((disp_id, _)) = self.nav
+                    && let Some(disp) = self.display_by_id(disp_id).cloned()
+                {
+                    let pt = Self::phys_to_local(&disp, x, y);
+                    self.last_cursor = pt;
+                    let evs = if let Some((_, nav)) = self.nav.as_mut() {
+                        nav.on_move(pt, now, &self.catalog)
+                    } else {
+                        Vec::new()
+                    };
+                    self.handle_nav_events(disp_id, evs);
                 }
             }
             SmAction::WheelRelease { x, y } => {
-                if let Some((disp_id, mut nav)) = self.nav.take() {
-                    if let Some(disp) = self.display_by_id(disp_id).cloned() {
-                        let pt = Self::phys_to_local(&disp, x, y);
-                        self.last_cursor = pt;
-                        let _ = nav.on_move(pt, now, &self.catalog);
-                        if let Some((anchor, slot_action)) = nav.resolve_release(&self.catalog) {
-                            self.execute_slot_action(slot_action, disp_id, anchor);
-                        } else {
-                            self.last_event = "松手在中心死区 -> 取消".into();
-                        }
+                if let Some((disp_id, mut nav)) = self.nav.take()
+                    && let Some(disp) = self.display_by_id(disp_id).cloned()
+                {
+                    let pt = Self::phys_to_local(&disp, x, y);
+                    self.last_cursor = pt;
+                    let _ = nav.on_move(pt, now, &self.catalog);
+                    if let Some((anchor, slot_action)) = nav.resolve_release(&self.catalog) {
+                        self.execute_slot_action(slot_action, disp_id, anchor);
+                    } else {
+                        self.last_event = "松手在中心死区 -> 取消".into();
                     }
                 }
             }
@@ -797,37 +993,38 @@ impl AppState {
         let now = self.now_ms();
         match action {
             SlotAction::Ping { ping_id } => {
-                let (art_paths, color, sound_name, display_name) = if let Some(c) =
-                    self.config.custom_pings.iter().find(|p| p.id == ping_id)
-                {
-                    let p = PathBuf::from(&c.file_path);
-                    let path = if p.exists() {
-                        p
+                let (art_paths, color, custom_sound, fallback_sound, display_name) =
+                    if let Some(c) = self.config.custom_pings.iter().find(|p| p.id == ping_id) {
+                        let p = self.paths.resolve_custom_path(&c.file_path);
+                        let path = if p.exists() {
+                            p
+                        } else {
+                            resolve_ping_texture(&self.assets_dir, FALLBACK_TEXTURE)
+                        };
+                        (
+                            vec![path],
+                            0x2E8BFF,
+                            c.sound.clone(),
+                            "sound:Base".to_string(),
+                            c.name.clone(),
+                        )
+                    } else if let Some(def) = ping_by_id(&ping_id) {
+                        let look = def.look(self.config.colorblind_pings);
+                        let paths: Vec<PathBuf> = look
+                            .art
+                            .iter()
+                            .map(|n| resolve_ping_texture(&self.assets_dir, n))
+                            .collect();
+                        (
+                            paths,
+                            look.color,
+                            None,
+                            format!("sound:{}", def.sound),
+                            def.name_zh.to_string(),
+                        )
                     } else {
-                        resolve_ping_texture(&self.assets_dir, FALLBACK_TEXTURE)
+                        return;
                     };
-                    (
-                        vec![path],
-                        0x2E8BFF,
-                        c.sound.clone().unwrap_or_else(|| "Base".into()),
-                        c.name.clone(),
-                    )
-                } else if let Some(def) = ping_by_id(&ping_id) {
-                    let look = def.look(self.config.colorblind_pings);
-                    let paths: Vec<PathBuf> = look
-                        .art
-                        .iter()
-                        .map(|n| resolve_ping_texture(&self.assets_dir, n))
-                        .collect();
-                    (
-                        paths,
-                        look.color,
-                        def.sound.to_string(),
-                        def.name_zh.to_string(),
-                    )
-                } else {
-                    return;
-                };
 
                 let is_allin = art_paths.len() == 2;
                 if self.config.keep_last_ping {
@@ -848,12 +1045,24 @@ impl AppState {
                     kept: self.config.keep_last_ping,
                     created_at: Instant::now(),
                 });
-                self.play_sound(&format!("sound:{sound_name}"), 1.0);
-                self.last_event = format!("信号 [{display_name}] @ ({:.0}, {:.0})", anchor.0, anchor.1);
+                self.play_custom_or_builtin_sound(custom_sound.as_deref(), &fallback_sound, 1.0);
+                self.last_event =
+                    format!("信号 [{display_name}] @ ({:.0}, {:.0})", anchor.0, anchor.1);
             }
             SlotAction::Emote { emote_ref } => {
+                let custom_item = self
+                    .config
+                    .custom_emotes
+                    .iter()
+                    .find(|e| e.id == emote_ref)
+                    .cloned();
                 let img_path =
-                    resolve_emote_anim_image(&self.assets_dir, &emote_ref, &self.config.custom_emotes);
+                    resolve_emote_anim_image(&self.paths, &emote_ref, &self.config.custom_emotes);
+                let fx = custom_item
+                    .as_ref()
+                    .and_then(|c| c.fx)
+                    .filter(|&v| v < EMOTE_FX_COUNT)
+                    .unwrap_or(0);
                 if self.active_emotes.len() >= MAX_ACTIVE_EMOTES {
                     self.active_emotes.remove(0);
                 }
@@ -864,15 +1073,27 @@ impl AppState {
                     size_px: self.config.emote_size_px,
                     duration_s: 3.0,
                     img_path,
+                    fx,
                     created_at: Instant::now(),
                 });
-                let emote_key = format!("emote:{emote_ref}");
-                if !self.sound_bank.play(&emote_key, self.config.volume) {
-                    self.play_sound("sound:Base", 0.75);
+                if let Some(c) = custom_item {
+                    self.play_custom_or_builtin_sound(c.sound.as_deref(), "sound:Base", 0.85);
+                } else {
+                    let emote_key = format!("emote:{emote_ref}");
+                    if !self.config.muted && !self.sound_bank.play(&emote_key, self.config.volume) {
+                        self.play_sound("sound:Base", 0.75);
+                    }
                 }
-                self.last_event = format!("表情 [{}] @ ({:.0}, {:.0})", emote_ref, anchor.0, anchor.1);
+                self.last_event =
+                    format!("表情 [{}] @ ({:.0}, {:.0})", emote_ref, anchor.0, anchor.1);
             }
             SlotAction::Spray { spray_id } => {
+                let custom_sound = self
+                    .config
+                    .custom_sprays
+                    .iter()
+                    .find(|s| s.id == spray_id)
+                    .and_then(|s| s.sound.clone());
                 let (id, evicted) = self.sprays.spawn(
                     spray_id.clone(),
                     display_id,
@@ -882,10 +1103,10 @@ impl AppState {
                     &self.config.spray,
                 );
                 if self.config.spray.play_sound {
-                    let sound = builtin_spray_by_id(&spray_id)
-                        .map(|b| b.sound)
-                        .unwrap_or(SPRAY_SOUND);
-                    self.play_sound(&format!("sound:{sound}"), 0.85);
+                    let fallback = builtin_spray_by_id(&spray_id)
+                        .map(|b| format!("sound:{}", b.sound))
+                        .unwrap_or_else(|| format!("sound:{SPRAY_SOUND}"));
+                    self.play_custom_or_builtin_sound(custom_sound.as_deref(), &fallback, 0.85);
                 }
                 self.last_event = format!(
                     "喷漆 #{id} [{spray_id}]（当前 {} 张，淘汰 {} 张）",
@@ -909,9 +1130,17 @@ impl AppState {
                 WheelCommand::ToggleMute => {
                     self.config.muted = !self.config.muted;
                     self.apply_config_change();
-                    self.last_event = if self.config.muted { "已静音".into() } else { "已取消静音".into() };
+                    self.last_event = if self.config.muted {
+                        "已静音".into()
+                    } else {
+                        "已取消静音".into()
+                    };
                     self.push_toast(
-                        if self.config.muted { "已静音" } else { "已取消静音" },
+                        if self.config.muted {
+                            "已静音"
+                        } else {
+                            "已取消静音"
+                        },
                         "可在设置页调整主音量",
                         0x007AFF,
                     );
@@ -920,7 +1149,11 @@ impl AppState {
                     self.enabled = !self.enabled;
                     self.apply_config_change();
                     self.push_toast(
-                        if self.enabled { "lolPing 已启用" } else { "lolPing 已暂停" },
+                        if self.enabled {
+                            "lolPing 已启用"
+                        } else {
+                            "lolPing 已暂停"
+                        },
                         "可在系统托盘或热键随时切换",
                         if self.enabled { 0x34C759 } else { 0xFF9500 },
                     );
