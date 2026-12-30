@@ -106,10 +106,10 @@ enum SlotAction {
 ```text
 Cargo.toml
 crates/
-├── core/        # Pure Rust: bindings, input state machine, wheel/sub-wheel geometry, spray queue, TOML config, event bus
-├── win-hook/    # Win32 WH_MOUSE_LL/WH_KEYBOARD_LL, async SendInput queue, fullscreen & foreground app probe, multi-monitor DPI
-├── audio/       # Low-latency pre-decoded PCM sound bank & mixer
-└── app/         # GPUI Kit macOS-style settings UI, multi-monitor overlay / spray windows, tray & startup
+├── core/        # Pure Rust: bindings, input state machine, wheel/sub-wheel geometry, spray queue, catalog, TOML config
+├── win-hook/    # Win32 WH_MOUSE_LL/WH_KEYBOARD_LL, live capture mode, async SendInput queue, IdleWatch parking, single-instance & startup
+├── audio/       # Low-latency pre-decoded PCM sound bank (rodio WAV + pure-Rust Ogg Opus decoder, 8-voice atomic cap)
+└── app/         # GPUI Kit Apple-style 5-tab settings UI, League/VALORANT wheel & aerosol FX, WebP/GIF anim engine, tray
 ```
 
 ---
@@ -136,5 +136,9 @@ Every architectural choice that an experiment can settle is prototyped before fu
   - **Recommendation**: Start with the in-process dedicated high-priority OS hook thread (zero IPC overhead, clean Drop unhooking), while keeping `lolping-win-hook` isolated as its own crate so it can be moved into a tiny helper binary later only if real-world GPU driver stalls ever push callback P99 > 1 ms.
 
 ### Spike C — Low-Latency Audio & Idle Zero-Redraw Verification
-- **Goal**: Measure trigger-to-audio latency (`rodio`/`cpal`/WASAPI) and confirm GPUI idle CPU/GPU usage drops to ~0% when no wheel/animation is active (including when static sprays are displayed).
-- **Status**: Next up (after user tests interactive Spike A+B feel on desktop).
+- **Goal**: Measure trigger-to-audio latency (`rodio`/`cpal`/WASAPI), decode bundled Ogg Opus emote audio without C/FFI deps, and confirm GPUI idle CPU/GPU usage drops to ~0% with 250ms `IdleWatch` overlay parking.
+- **Observed Results (2026-12-30)**:
+  - `lolping-audio` decodes all **24 WAV** ping/spray/erase clips via `rodio 0.23` plus all **44 bundled Ogg Opus** League emote clips via a custom RFC 3533 Ogg page reader + pure-Rust `opus-decoder 0.1.1` (total **68** pre-decoded `Arc<[f32]>` clips, zero-copy `ClipSource`, `MAX_CONCURRENT_VOICES = 8`).
+  - Note: `opus-decoder` and `image` are compiled with `opt-level = 3` (`overflow-checks = false` for `opus-decoder`) in `[profile.dev.package]` for fast startup decoding and smooth animated WebP/GIF playback.
+  - `OverlayView` requests animation frames strictly on demand (`has_active_animations`) and parks idle overlays off-display after `250 ms` (`IDLE_PARK_MS`) keeping `1 px` on-monitor to preserve DPI while allowing QQ/WeChat/Snipping Tool window detection to pass through cleanly.
+- **Status**: **Verified & Shipped in v1** (see `docs/roadmap.md` for v1.x release polish and v2 plans).
